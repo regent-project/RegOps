@@ -1,6 +1,6 @@
 # Windows: C:\ProgramData\regops\config.toml (service "regops", MSI)
-# Where compliance outcomes go: "None" (standalone, only logged) or "Regency"
-# (pushed to regency's endpoint, configured in [Regency] below). Top-level key:
+# Where compliance reports go: "None" (standalone, only logged) or "Regency"
+# (pushed to regency's agent gateway, configured in [Regency] below). Top-level key:
 # it must stay before the first [Section].
 Reporting = "None"
 
@@ -8,7 +8,7 @@ Reporting = "None"
 # repo = "https://my.git.server/my/git/repository.git"
 branch = "main"
 local_path = 'C:\ProgramData\regops\repo'
-expected_state_path = "expected_state.yaml"
+desired_state_path = "desired_state.yaml"
 
 [SystemIntegration]
 log_level = "Info"
@@ -38,9 +38,9 @@ auto_update = false
 # Reporting to regency (used when Reporting = "Regency").
 # [Regency]
 # endpoint = "https://regency.example.com:8443"
-# # CA certificate(s), PEM, of the endpoint's server certificate
+# # CA certificate(s), PEM, of the agent gateway's server certificate
 # ca_cert_path = 'C:\ProgramData\regops\regency-ca.pem'
-# # TLS name in the endpoint's certificate (default: the endpoint URL's host)
+# # TLS name in the agent gateway's certificate (default: the endpoint URL's host)
 # server_name = "regency.example.com"
 # # Default: hostname. Must equal this host's id in regency inventories (valid DNS name)
 # host_id = "web-01"
@@ -52,14 +52,14 @@ auto_update = false
 # key_path = 'C:\ProgramData\regops\regency\client.key'
 # enrollment_token_path = 'C:\ProgramData\regops\regency-enrollment.token'
 # renew_before_sec = 604800
-# # Outcomes wait here until the endpoint accepted them (oldest dropped beyond the bound)
+# # Reports wait here until the agent gateway accepted them (oldest dropped beyond the bound)
 # spool_dir = 'C:\ProgramData\regops\spool'
 # spool_max_entries = 1000
 # retry_interval_sec = 30
 # request_timeout_sec = 10
 # # Live view: stream each pass to regency while it runs (best effort)
 # live = true
-# # Log of each pass sent with its outcome (bytes, estimate; 0 = none); regency
+# # Log of each pass sent with its report (bytes, estimate; 0 = none); regency
 # # may crop it further to its own "run log" setting
 # run_log_max_bytes = 1048576
 # # Labels of this host: regency puts it in the inventories they select

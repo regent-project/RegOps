@@ -21,11 +21,11 @@
         <Directory Id='APPLICATIONFOLDER' Name='RegOps'>
           <Component Id='binary' Guid='*'>
             <File Id='exe' Name='regops.exe' DiskId='1' Source='$(var.CargoTargetBinDir)\regops.exe' KeyPath='yes' />
-            <!-- LocalSystem: regops applies expected states to this machine.
+            <!-- LocalSystem: regops applies desired states to this machine.
                  Installed manual: write the configuration, then
                  Set-Service regops -StartupType Automatic; Start-Service regops -->
             <ServiceInstall Id='service' Name='regops' DisplayName='RegOps'
-                            Description='GitOps agent: applies expected states pulled from Git'
+                            Description='GitOps agent: applies desired states pulled from Git'
                             Type='ownProcess' Start='demand' ErrorControl='normal' Account='LocalSystem'
                             Arguments='--windows-service --config-path "[CommonAppDataFolder]regops\config.toml"'>
               <ServiceConfigFailureActions OnInstall='yes' OnReinstall='yes' ResetPeriod='86400'>

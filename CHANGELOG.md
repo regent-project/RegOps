@@ -1,31 +1,26 @@
-# Release v0.17.0
+# Release v0.18.0
 
 ## What's Changed
 
-### Fleet model in regency
+### Breaking: standard terminology
 
-- With `Reporting = "Regency"`, each outcome also tells regency where the pass's
-  expected state comes from (`[Git]` repository URL without credentials, branch and
-  file, besides the commit already sent) and the expected state itself (JSON).
-  regency shows whether the host runs the latest commit of its repository and
-  whether its state matches the one regency assigns to it.
-- New `[Regency]` key `labels` (e.g. `labels = { env = "prod", role = "web" }`):
-  the host's labels, sent with every outcome; regency puts the host in the
-  inventories (and assignments) they select. Keys are `[a-zA-Z_][a-zA-Z0-9_]*`,
-  except `host` and `source`.
+regops now uses the vocabulary of Kubernetes, PowerShell DSC, Ansible and
+Puppet. Old names are **not** accepted any more: update your configuration
+and your Git repository before upgrading.
+
+- Configuration: `expected_state_path` is now `desired_state_path` (in the
+  `[Git]` section). Its default file is `desired_state.yaml` (was
+  `expected_state.yaml`).
+- CLI: `--expected-state-path` is now `--desired-state-path`, and
+  `--mode enforce` is now `--mode apply`.
+- Configuration: `mode = "Enforce"` is now `mode = "Apply"`.
+- Desired-state YAML follows regent-sdk 0.27.0: `Privilege: !WithSudo` is now
+  `Become: !Sudo` (`!WithSudoRs` is now `!SudoRs`). See the regent-sdk
+  release notes for the other renamed types.
+- Reporting to regency now uses the `ReportRun` RPC (was `ReportOutcome`), so
+  it needs regency 0.9.0 or later. Outcomes already in the spool are still sent:
+  the wire encoding did not change.
 
 ### Other changes
 
-- Updated following latest regent-sdk update (v0.26.0).
-
-## Installation
-
-### Debian/Ubuntu
-```bash
-sudo dpkg -i ./regops_<version>_amd64.deb
-```
-
-### RHEL/CentOS/Fedora
-```bash
-sudo rpm -i ./regops-<version>.<arch>.rpm
-```
+- Updated to regent-sdk v0.27.0.

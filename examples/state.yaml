@@ -1,12 +1,12 @@
 Attributes:
   - Name: web server is installed
-    Privilege: !WithSudo
+    Become: !Sudo
     Timeout: 30s
     Detail: !Apt
       Package: apache2
       State: Present
   - Name: web service is always running
-    Privilege: !WithSudo
+    Become: !Sudo
     Timeout: 5s
     Detail: !Service
       Name: apache2

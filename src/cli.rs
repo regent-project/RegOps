@@ -56,8 +56,8 @@ pub enum ConfigCommands {
         branch: String,
         #[arg(long, default_value = "/home/regops/repo")]
         local_path: String,
-        #[arg(long, default_value = "expected_state.yaml")]
-        expected_state_path: String,
+        #[arg(long, default_value = "desired_state.yaml")]
+        desired_state_path: String,
         #[arg(short, long, value_enum, default_value = "assess")]
         mode: RunningMode,
         #[arg(short, long, default_value = "30")]
@@ -111,7 +111,7 @@ pub fn config_init(
     repo: &str,
     branch: &str,
     local_path: &str,
-    expected_state_path: &str,
+    desired_state_path: &str,
     mode: RunningMode,
     interval_sec: u64,
     log_level: LogLevel,
@@ -162,7 +162,7 @@ pub fn config_init(
             repo: Some(repo.to_string()),
             branch: branch.to_string(),
             local_path: local_path.to_string(),
-            expected_state_path: expected_state_path.to_string(),
+            desired_state_path: desired_state_path.to_string(),
             auth,
         },
         behavior: BehaviorConfig {

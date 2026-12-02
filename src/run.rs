@@ -1,9 +1,9 @@
-use regent_sdk::hosts::handlers::{ConnectionMethod, TargetUser};
+use regent_sdk::hosts::transports::{Connection, TargetUser};
 use regent_sdk::hosts::live::RunLog;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::state::compliance::HostStatus;
-use regent_sdk::task::{Job, RegentTask, RegentTaskResult};
-use regent_sdk::{ExpectedState, RegentError};
+use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
+use regent_sdk::{DesiredState, RegentError};
 use tracing::{error, info, span, warn};
 
 use crate::common::{GitAuthentication, RunningMode, init_tracing};
@@ -66,22 +66,22 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
         }
     }
 
-    let expected_state_description = match std::fs::read_to_string(format!(
+    let desired_state_description = match std::fs::read_to_string(format!(
         "{}/{}",
-        config.git.local_path, config.git.expected_state_path
+        config.git.local_path, config.git.desired_state_path
     )) {
         Ok(content) => content,
         Err(details) => {
             error!(?details, "Failed to get file content");
-            return Err(format!("Failed to read expected state file: {}", details));
+            return Err(format!("Failed to read desired state file: {}", details));
         }
     };
 
-    let expected_state = match ExpectedState::from_raw_yaml(&expected_state_description) {
+    let desired_state = match DesiredState::from_raw_yaml(&desired_state_description) {
         Ok(state) => state,
         Err(error_detail) => {
             error!("Wrong yaml content : {:?}", error_detail);
-            return Err(format!("Invalid expected state YAML: {:?}", error_detail));
+            return Err(format!("Invalid desired state YAML: {:?}", error_detail));
         }
     };
 
@@ -91,14 +91,14 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
         None => None,
     };
 
-    let source = state_source(&config, &expected_state);
-    let (result, run_log) = run_task(&config, &host_id, expected_state, reporter.as_deref()).await;
+    let source = state_source(&config, &desired_state);
+    let (result, run_log) = run_task(&config, &host_id, desired_state, reporter.as_deref()).await;
     log_outcome(&result);
     if let Some(reporter) = &reporter {
         reporter.record(&result, &source, run_log.as_ref())?;
         // Best effort: what cannot be sent now stays spooled for the service
         if let Err(details) = reporter.flush().await {
-            warn!(details, "Outcome spooled but not reported yet");
+            warn!(details, "Report spooled but not reported yet");
         }
     }
 
@@ -106,8 +106,8 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One pass: sync the repository, run the expected state as a `RegentTask` on
-/// localhost (so the outcome is the same `RegentTaskResult` remote runners
+/// One pass: sync the repository, run the desired state as a `RegentTask` on
+/// localhost (so the report is the same `RegentTaskReport` remote runners
 /// produce), log it and hand it to the reporter if any.
 pub async fn perform_compliance_pass(
     config: &RegOpsConfig,
@@ -143,27 +143,27 @@ pub async fn perform_compliance_pass(
         }
     }
 
-    let expected_state_description = match std::fs::read_to_string(format!(
+    let desired_state_description = match std::fs::read_to_string(format!(
         "{}/{}",
-        config.git.local_path, config.git.expected_state_path
+        config.git.local_path, config.git.desired_state_path
     )) {
         Ok(content) => content,
         Err(details) => {
             error!(?details, "Failed to get file content");
-            return Err(format!("Failed to read expected state file: {}", details));
+            return Err(format!("Failed to read desired state file: {}", details));
         }
     };
 
-    let expected_state = match ExpectedState::from_raw_yaml(&expected_state_description) {
+    let desired_state = match DesiredState::from_raw_yaml(&desired_state_description) {
         Ok(state) => state,
         Err(error_detail) => {
             error!("Wrong yaml content : {:?}", error_detail);
-            return Err(format!("Invalid expected state YAML: {:?}", error_detail));
+            return Err(format!("Invalid desired state YAML: {:?}", error_detail));
         }
     };
 
-    let source = state_source(config, &expected_state);
-    let (result, run_log) = run_task(config, host_id, expected_state, reporter).await;
+    let source = state_source(config, &desired_state);
+    let (result, run_log) = run_task(config, host_id, desired_state, reporter).await;
     log_outcome(&result);
     if let Some(reporter) = reporter {
         reporter.record(&result, &source, run_log.as_ref())?;
@@ -172,28 +172,28 @@ pub async fn perform_compliance_pass(
     Ok(())
 }
 
-/// Run the expected state on localhost as a `RegentTask`. Always returns a
+/// Run the desired state on localhost as a `RegentTask`. Always returns a
 /// result: failures (host busy, connection, …) are inside it. With a reporter,
 /// the pass runs live (streamed to regency) and its log is returned too.
 async fn run_task(
     config: &RegOpsConfig,
     host_id: &str,
-    expected_state: ExpectedState,
+    desired_state: DesiredState,
     reporter: Option<&Reporter>,
-) -> (RegentTaskResult, Option<RunLog>) {
+) -> (RegentTaskReport, Option<RunLog>) {
     // We expect the user which runs Regops to have required permissions with
     // non-interactive sudo capability.
     let mut managed_host_builder = ManagedHostBuilder::new(
         host_id,
         "localhost",
-        Some(ConnectionMethod::Localhost(TargetUser::current_user())),
+        Some(Connection::Localhost(TargetUser::current_user())),
     );
     managed_host_builder.set_host_lock(config.host_lock_settings());
     let job = match config.behavior.mode {
-        RunningMode::Assess => Job::Assess,
-        RunningMode::Enforce => Job::Reach,
+        RunningMode::Assess => Mode::Assess,
+        RunningMode::Apply => Mode::Apply,
     };
-    let mut task = RegentTask::from(managed_host_builder, expected_state, job);
+    let mut task = RegentTask::from(managed_host_builder, desired_state, job);
     let Some(reporter) = reporter else {
         return (task.run(None).await, None);
     };
@@ -204,16 +204,16 @@ async fn run_task(
     (result, Some(live.finish().await))
 }
 
-fn log_outcome(result: &RegentTaskResult) {
+fn log_outcome(result: &RegentTaskReport) {
     match result.outcome() {
         Ok(status) => match status.state {
-            HostStatus::AlreadyCompliant => info!("Already compliant"),
-            HostStatus::NotCompliant => {
+            HostStatus::Compliant => info!("Already compliant"),
+            HostStatus::NonCompliant => {
                 warn!(remediations = ?status.all_remediations(), "Not compliant")
             }
-            HostStatus::ReachComplianceSuccess => info!("Compliance reached"),
-            HostStatus::ReachComplianceFailed => warn!("Failed to reach compliance"),
-            HostStatus::Aborted => warn!("Pass aborted"),
+            HostStatus::Remediated => info!("Desired state applied"),
+            HostStatus::Failed => warn!("Failed to apply the desired state"),
+            HostStatus::Cancelled => warn!("Pass cancelled"),
         },
         Err(RegentError::HostBusy(details)) => {
             info!(
@@ -225,15 +225,15 @@ fn log_outcome(result: &RegentTaskResult) {
     }
 }
 
-/// What regency is told about the expected state of a pass (D28): the
+/// What regency is told about the desired state of a pass (D28): the
 /// repository, branch, file and commit it comes from, and its content.
-fn state_source(config: &RegOpsConfig, expected_state: &ExpectedState) -> StateSource {
+fn state_source(config: &RegOpsConfig, desired_state: &DesiredState) -> StateSource {
     StateSource {
         revision: head_commit(&config.git.local_path),
         repo: config.git.repo.clone().map(|r| redact_url(&r)).unwrap_or_default(),
         branch: config.git.branch.clone(),
-        path: config.git.expected_state_path.clone(),
-        expected_state_json: serde_json::to_string(expected_state).ok(),
+        path: config.git.desired_state_path.clone(),
+        desired_state_json: serde_json::to_string(desired_state).ok(),
     }
 }
 

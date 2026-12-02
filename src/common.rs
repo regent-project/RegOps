@@ -50,7 +50,7 @@ impl LogLevel {
 #[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum RunningMode {
     Assess,
-    Enforce,
+    Apply,
 }
 
 /// Which system package format to download and install for self-updates.
@@ -93,13 +93,13 @@ pub fn default_config_path() -> String {
     }
 }
 
-/// Where compliance outcomes are reported.
+/// Where compliance reports are sent.
 #[derive(Debug, Default, Deserialize, Serialize, Copy, Clone, PartialEq, Eq, ValueEnum)]
 pub enum Reporting {
-    /// Standalone: outcomes are only logged.
+    /// Standalone: reports are only logged.
     #[default]
     None,
-    /// Pushed to regency's endpoint (configured in `[Regency]`).
+    /// Pushed to regency's agent gateway (configured in `[Regency]`).
     Regency,
 }
 

@@ -1,7 +1,7 @@
 //! Running as a Windows service (`--windows-service`, set by the MSI's service
 //! registration): the Service Control Manager starts the usual service loop
 //! on its own thread; Stop and Shutdown end the process, like SIGTERM under
-//! systemd (outcomes are spooled on disk, nothing is lost).
+//! systemd (reports are spooled on disk, nothing is lost).
 
 use std::ffi::OsString;
 use std::time::Duration;

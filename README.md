@@ -4,7 +4,7 @@ A lightweight GitOps agent written in Rust and built on top of the `regent-sdk` 
 
 ## Features
 
-* **Decentralized Configuration Management:** Hosts independently manage and enforce their own configurations, combining autonomous local execution with the control, version history, and auditability of a central Git repository.
+* **Decentralized Configuration Management:** Hosts independently manage and apply their own configurations, combining autonomous local execution with the control, version history, and auditability of a central Git repository.
 * **System Service Native:** Full systemd integration for seamless background execution, enabling easy startup, shutdown, and persistence (`systemctl start regops`).
 * **Standardized Logging:** Automatic log capture via systemd (`journalctl -u regops`), removing the need for manual file management.
 * **Self-Update:** Optional auto-update from GitHub releases. When enabled, the agent periodically checks for new releases, downloads the appropriate package (.deb or .rpm), installs it, and restarts automatically.
@@ -13,8 +13,8 @@ A lightweight GitOps agent written in Rust and built on top of the `regent-sdk` 
 
 ```mermaid
 graph TD
-    Start([Start Agent Loop]) --> Pull[Pull Expected State YAML from Remote Git Repo]
-    Pull --> Apply[Assess or Enforce Expected Configuration to Localhost]
+    Start([Start Agent Loop]) --> Pull[Pull Desired State YAML from Remote Git Repo]
+    Pull --> Apply[Assess or Apply the Desired State on Localhost]
     Apply --> Sleep[Sleep for X Seconds]
     Sleep --> Start
 ```
@@ -41,8 +41,8 @@ regops config init \
   --repo https://github.com/your-org/your-repo.git \
   --branch main \
   --local-path /home/regops/repo \
-  --expected-state-path expected_state.yaml \
-  --mode enforce \
+  --desired-state-path desired_state.yaml \
+  --mode apply \
   --interval-sec 60 \
   --log-level info \
   --log-format raw
@@ -85,7 +85,7 @@ When `auto_update` is `true`, an `[AutoUpdate]` section is required. The agent c
 
 ### Reporting to regency
 
-By default RegOps is standalone: outcomes are only logged. To report every pass to
+By default RegOps is standalone: reports are only logged. To report every pass to
 [regency](https://github.com/regent-project)'s endpoint, set the top-level
 `Reporting` key (before the first `[Section]` of the file) and add a `[Regency]`
 section:
@@ -95,27 +95,27 @@ Reporting = "Regency"
 
 [Regency]
 endpoint = "https://regency.example.com:8443"
-ca_cert_path = "/etc/regops/regency-ca.pem"   # CA of the endpoint's server certificate
+ca_cert_path = "/etc/regops/regency-ca.pem"   # CA of the agent gateway's server certificate
 # host_id = "web-01"         # default: hostname; must equal the host's id in regency inventories
 tls_mode = "ExternalCa"      # ExternalCa | BuiltInCa | SelfSigned
 ```
 
-Each pass runs the expected state as a regent-sdk `RegentTask`, so the outcome is
-the same `RegentTaskResult` regency's runners produce. It is written to an on-disk
+Each pass runs the desired state as a regent-sdk `RegentTask`, so the report is
+the same `RegentTaskReport` regency's runners produce. It is written to an on-disk
 spool (`/var/lib/regops/spool` by default) and pushed over gRPC/mTLS by a separate
-task: the compliance loop never waits for the network, and an outcome is deleted
-only once the endpoint accepted it (retried with the same idempotency key).
-Outcomes the endpoint refuses for good go to `spool/rejected/`.
+task: the compliance loop never waits for the network, and a report is deleted
+only once the agent gateway accepted it (retried with the same idempotency key).
+Reports the agent gateway refuses for good go to `spool/rejected/`.
 
 Live view: while a pass runs, RegOps streams what it does (attributes, commands and
-their output, secrets redacted) to the endpoint (`live = true`, default), so regency
+their output, secrets redacted) to the agent gateway (`live = true`, default), so regency
 shows it as it happens. This is best effort: nothing is retried, and the pass never
 waits for it. The log of the pass (up to `run_log_max_bytes`, 1 MiB by default) is
-sent with its outcome, through the spool, for regency's history.
+sent with its report, through the spool, for regency's history.
 
-Fleet model: each outcome also carries the host's labels (`labels = { env =
+Fleet model: each report also carries the host's labels (`labels = { env =
 "prod", role = "web" }` in `[Regency]`), which put it in regency's inventories and
-assignments, and where its expected state comes from (repository URL without
+assignments, and where its desired state comes from (repository URL without
 credentials, branch, file, commit) with the state itself. regency shows whether the
 host runs the latest commit of its repository (when that repository is one of
 regency's Git sources) and whether its state matches the one its assignment gives.

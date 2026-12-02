@@ -1,4 +1,4 @@
-//! mTLS towards regency's endpoint: the client certificate in each `TlsMode`, and
+//! mTLS towards regency's agent gateway: the client certificate in each `TlsMode`, and
 //! the gRPC channel.
 
 use std::io::Write;
@@ -36,7 +36,7 @@ pub async fn client_identity(config: &RegencyConfig, host_id: &str) -> Result<Id
     }
 }
 
-/// gRPC channel to the endpoint, with the given client identity (none: only for
+/// gRPC channel to the agent gateway, with the given client identity (none: only for
 /// enrollment).
 pub async fn channel(config: &RegencyConfig, identity: Option<Identity>) -> Result<Channel, String> {
     channel_with_timeout(config, identity, Some(Duration::from_secs(config.request_timeout_sec))).await

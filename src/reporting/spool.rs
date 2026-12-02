@@ -1,8 +1,8 @@
-//! On-disk spool of outcomes not yet accepted by the endpoint.
+//! On-disk spool of reports not yet accepted by the agent gateway.
 //!
-//! One file per outcome (`<finished_at µs>-<idempotency key>.pb`, the serialized
-//! `ReportOutcomeRequest`), so they are sent in order and survive restarts. Files
-//! the endpoint will never accept are moved to `rejected/`.
+//! One file per report (`<finished_at µs>-<idempotency key>.pb`, the serialized
+//! `ReportRunRequest`), so they are sent in order and survive restarts. Files
+//! the agent gateway will never accept are moved to `rejected/`.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ impl Spool {
         Ok(Self { dir, max_entries })
     }
 
-    /// Store one outcome; beyond `max_entries`, drop the oldest ones.
+    /// Store one report; beyond `max_entries`, drop the oldest ones.
     pub fn push(&self, finished_at_micros: i64, idempotency_key: &str, bytes: &[u8]) -> Result<(), String> {
         let key: String = idempotency_key
             .chars()
@@ -39,7 +39,7 @@ impl Spool {
             warn!(
                 excess,
                 max_entries = self.max_entries,
-                "Spool full: dropping the oldest unsent outcome(s)"
+                "Spool full: dropping the oldest unsent report(s)"
             );
             for path in entries.iter().take(excess) {
                 self.remove(path);
@@ -48,7 +48,7 @@ impl Spool {
         Ok(())
     }
 
-    /// Spooled outcomes, oldest first.
+    /// Spooled reports, oldest first.
     pub fn entries(&self) -> Result<Vec<PathBuf>, String> {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.dir)
             .map_err(|e| format!("Failed to read spool {}: {}", self.dir.display(), e))?
@@ -61,15 +61,15 @@ impl Spool {
 
     pub fn remove(&self, path: &Path) {
         if let Err(details) = std::fs::remove_file(path) {
-            warn!(%details, path = %path.display(), "Failed to remove spooled outcome");
+            warn!(%details, path = %path.display(), "Failed to remove spooled report");
         }
     }
 
-    /// Keep an outcome the endpoint will never accept aside, for inspection.
+    /// Keep a report the agent gateway will never accept aside, for inspection.
     pub fn reject(&self, path: &Path) {
         let Some(name) = path.file_name() else { return };
         if let Err(details) = std::fs::rename(path, self.dir.join("rejected").join(name)) {
-            warn!(%details, path = %path.display(), "Failed to move rejected outcome");
+            warn!(%details, path = %path.display(), "Failed to move rejected report");
             self.remove(path);
         }
     }

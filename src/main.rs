@@ -87,7 +87,7 @@ pub(crate) async fn async_main() {
                     repo,
                     branch,
                     local_path,
-                    expected_state_path,
+                    desired_state_path,
                     mode,
                     interval_sec,
                     log_level,
@@ -103,7 +103,7 @@ pub(crate) async fn async_main() {
                         &repo,
                         &branch,
                         &local_path,
-                        &expected_state_path,
+                        &desired_state_path,
                         mode,
                         interval_sec,
                         log_level,
@@ -259,7 +259,7 @@ async fn run(config_path: &str) -> Result<(), String> {
     let host_id = config.host_id(&hostname);
     let reporter = match config.regency_reporting() {
         Some(regency) => {
-            info!(endpoint = %regency.endpoint, host_id, "Reporting outcomes to regency");
+            info!(endpoint = %regency.endpoint, host_id, "Sending reports to regency");
             Some(Reporter::new(regency, &host_id)?)
         }
         None => None,

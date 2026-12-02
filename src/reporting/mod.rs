@@ -1,12 +1,12 @@
-//! Reporting outcomes to regency (`Reporting = "Regency"`).
+//! Sending reports to regency (`Reporting = "Regency"`).
 //!
-//! Each compliance pass records its `RegentTaskResult` in an on-disk spool
+//! Each compliance pass records its `RegentTaskReport` in an on-disk spool
 //! ([`Reporter::record`], fast and local: never blocks the compliance loop). A
-//! separate task ([`Reporter::run_sender`]) pushes spooled outcomes to the
-//! endpoint over mTLS and deletes each one only once the endpoint accepted it;
+//! separate task ([`Reporter::run_sender`]) pushes spooled reports to the
+//! endpoint over mTLS and deletes each one only once the agent gateway accepted it;
 //! after a failure it retries the same message (same idempotency key) later.
-//! While a pass runs, its live view is streamed to the endpoint ([`live`]) and
-//! its log is spooled with the outcome.
+//! While a pass runs, its live view is streamed to the agent gateway ([`live`]) and
+//! its log is spooled with the report.
 
 pub mod live;
 mod spool;
@@ -18,16 +18,16 @@ use std::time::Duration;
 
 use regent_sdk::proto::grpc::reporting::reporting_client::ReportingClient;
 use regent_sdk::proto::runtime::{Parse, Serialize};
-use regent_sdk::proto::{ReportOutcomeRequest, ReporterInfo};
+use regent_sdk::proto::{ReportRunRequest, ReporterInfo};
 use regent_sdk::hosts::live::{LiveSink, RunLog};
-use regent_sdk::task::RegentTaskResult;
+use regent_sdk::task::RegentTaskReport;
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::config::RegencyConfig;
 use spool::Spool;
 
-/// Where the expected state of a pass comes from, reported with its outcome
+/// Where the desired state of a pass comes from, sent with its report
 /// (regency compares it with its Git sources and the host's assignment).
 #[derive(Debug, Default, Clone)]
 pub struct StateSource {
@@ -35,10 +35,10 @@ pub struct StateSource {
     pub revision: Option<String>,
     pub repo: String,
     pub branch: String,
-    /// The expected state file, in the repository.
+    /// The desired state file, in the repository.
     pub path: String,
-    /// The applied `ExpectedState`, serde JSON.
-    pub expected_state_json: Option<String>,
+    /// The applied `DesiredState`, serde JSON.
+    pub desired_state_json: Option<String>,
 }
 
 pub struct Reporter {
@@ -64,10 +64,10 @@ impl Reporter {
         live::LivePass::start(&self.config, &self.host_id)
     }
 
-    /// Spool one outcome (with the pass's log, if kept) for sending.
+    /// Spool one report (with the pass's log, if kept) for sending.
     pub fn record(
         &self,
-        result: &RegentTaskResult,
+        result: &RegentTaskReport,
         source: &StateSource,
         run_log: Option<&RunLog>,
     ) -> Result<(), String> {
@@ -81,21 +81,21 @@ impl Reporter {
         reporter.set_source_repo(source.repo.as_str());
         reporter.set_source_branch(source.branch.as_str());
         reporter.set_source_path(source.path.as_str());
-        if let Some(state) = &source.expected_state_json {
-            reporter.set_expected_state_json(state.as_str());
+        if let Some(state) = &source.desired_state_json {
+            reporter.set_desired_state_json(state.as_str());
         }
         for (key, value) in &self.config.labels {
             reporter.labels_mut().insert(key.as_str(), value.as_str());
         }
-        let mut request = ReportOutcomeRequest::new();
-        request.set_result(result.to_proto());
+        let mut request = ReportRunRequest::new();
+        request.set_report(result.to_proto());
         request.set_reporter(reporter);
         if let Some(run_log) = run_log.filter(|log| !log.updates().is_empty() || log.is_truncated()) {
             request.set_run_log(run_log.to_proto());
         }
         let bytes = request
             .serialize()
-            .map_err(|e| format!("Failed to serialize the outcome: {:?}", e))?;
+            .map_err(|e| format!("Failed to serialize the report: {:?}", e))?;
         self.spool.push(
             result.finished_at().timestamp_micros(),
             result.idempotency_key(),
@@ -105,8 +105,8 @@ impl Reporter {
         Ok(())
     }
 
-    /// Push spooled outcomes forever: right after each record, and every
-    /// `retry_interval_sec` while the endpoint cannot be reached.
+    /// Push spooled reports forever: right after each record, and every
+    /// `retry_interval_sec` while the agent gateway cannot be reached.
     pub async fn run_sender(self: Arc<Self>) {
         let retry = Duration::from_secs(self.config.retry_interval_sec);
         loop {
@@ -118,15 +118,15 @@ impl Reporter {
                     }
                 }
                 Err(details) => {
-                    warn!(details, "Failed to report outcomes to regency; will retry");
+                    warn!(details, "Failed to send reports to regency; will retry");
                     tokio::time::sleep(retry).await;
                 }
             }
         }
     }
 
-    /// Send every spooled outcome, oldest first. Stops at the first error that is
-    /// not specific to one outcome.
+    /// Send every spooled report, oldest first. Stops at the first error that is
+    /// not specific to one report.
     pub async fn flush(&self) -> Result<(), String> {
         let entries = self.spool.entries()?;
         if entries.is_empty() {
@@ -138,25 +138,25 @@ impl Reporter {
         for path in entries {
             let request = match std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| ReportOutcomeRequest::parse(&bytes).map_err(|e| format!("{e:?}")))
+                .and_then(|bytes| ReportRunRequest::parse(&bytes).map_err(|e| format!("{e:?}")))
             {
                 Ok(request) => request,
                 Err(details) => {
-                    error!(details, path = %path.display(), "Unreadable spooled outcome, set aside");
+                    error!(details, path = %path.display(), "Unreadable spooled report, set aside");
                     self.spool.reject(&path);
                     continue;
                 }
             };
-            match client.report_outcome(request).await {
+            match client.report_run(request).await {
                 Ok(_) => {
-                    debug!(path = %file_name(&path), "Outcome reported");
+                    debug!(path = %file_name(&path), "Report reported");
                     self.spool.remove(&path);
                 }
                 Err(status) if status.code() == tonic::Code::InvalidArgument => {
                     error!(
                         reason = status.message(),
                         path = %file_name(&path),
-                        "Outcome refused by regency, set aside in the spool's rejected/ directory"
+                        "Report refused by regency, set aside in the spool's rejected/ directory"
                     );
                     self.spool.reject(&path);
                 }
@@ -165,7 +165,7 @@ impl Reporter {
                 }
             }
         }
-        info!("Spooled outcomes reported to regency");
+        info!("Spooled reports reported to regency");
         Ok(())
     }
 }
@@ -179,7 +179,7 @@ fn file_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     //! A local mTLS collector (test CA, client certificates required except for
-    //! Enroll) receiving outcomes from a Reporter.
+    //! Enroll) receiving reports from a Reporter.
 
     use super::*;
     use std::sync::Mutex;
@@ -187,10 +187,10 @@ mod tests {
     use regent_sdk::proto::grpc::reporting::reporting_server::{Reporting, ReportingServer};
     use regent_sdk::proto::{
         EnrollRequest, EnrollResponse, RenewCertificateRequest, RenewCertificateResponse,
-        ReportLiveRequest, ReportLiveResponse, ReportOutcomeResponse,
+        ReportLiveRequest, ReportLiveResponse, ReportRunResponse,
     };
     use regent_sdk::state::compliance::ManagedHostStatus;
-    use regent_sdk::task::Job;
+    use regent_sdk::task::Mode;
     use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
     use tonic::{Request, Response, Status};
 
@@ -224,9 +224,9 @@ mod tests {
         reported: Vec<String>,
         /// (host_id, seq) of each live update received
         live: Vec<(String, u64)>,
-        /// number of updates in the run log of each outcome
+        /// number of updates in the run log of each report
         run_logs: Vec<usize>,
-        /// (labels, source repo) of each outcome's reporter
+        /// (labels, source repo) of each report's reporter
         reporters: Vec<(Vec<(String, String)>, String)>,
         enrolled: usize,
         renewed: usize,
@@ -239,14 +239,14 @@ mod tests {
 
     #[tonic::async_trait]
     impl Reporting for Collector {
-        async fn report_outcome(
+        async fn report_run(
             &self,
-            request: Request<ReportOutcomeRequest>,
-        ) -> Result<Response<ReportOutcomeResponse>, Status> {
+            request: Request<ReportRunRequest>,
+        ) -> Result<Response<ReportRunResponse>, Status> {
             if request.peer_certs().is_none_or(|certs| certs.is_empty()) {
                 return Err(Status::unauthenticated("client certificate required"));
             }
-            let host_id = request.get_ref().result().host_id().to_string();
+            let host_id = request.get_ref().report().host_id().to_string();
             if host_id != "web-01" {
                 return Err(Status::invalid_argument("host_id differs from the identity"));
             }
@@ -263,7 +263,7 @@ mod tests {
             if request.get_ref().has_run_log() {
                 calls.run_logs.push(request.get_ref().run_log().updates().len());
             }
-            Ok(Response::new(ReportOutcomeResponse::new()))
+            Ok(Response::new(ReportRunResponse::new()))
         }
 
         async fn report_live(
@@ -369,15 +369,15 @@ mod tests {
         Setup { dir, config, ca, calls }
     }
 
-    fn result(host_id: &str, key: &str) -> RegentTaskResult {
+    fn result(host_id: &str, key: &str) -> RegentTaskReport {
         let now = chrono::Utc::now();
-        RegentTaskResult::from(
+        RegentTaskReport::from(
             key.to_string(),
             host_id.to_string(),
-            Job::Assess,
+            Mode::Assess,
             now,
             now,
-            Ok(ManagedHostStatus::already_compliant()),
+            Ok(ManagedHostStatus::compliant()),
         )
     }
 
@@ -444,8 +444,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_pass_streams_its_live_view_and_reports_its_log() {
-        use regent_sdk::ExpectedState;
-        use regent_sdk::hosts::handlers::{ConnectionMethod, TargetUser};
+        use regent_sdk::DesiredState;
+        use regent_sdk::hosts::transports::{Connection, TargetUser};
         use regent_sdk::hosts::managed_host::ManagedHostBuilder;
         use regent_sdk::task::RegentTask;
 
@@ -459,14 +459,14 @@ mod tests {
         let mut builder = ManagedHostBuilder::new(
             "web-01",
             "localhost",
-            Some(ConnectionMethod::Localhost(TargetUser::current_user())),
+            Some(Connection::Localhost(TargetUser::current_user())),
         );
         builder.set_host_lock(None);
-        let state = ExpectedState::from_raw_yaml(
-            "Attributes:\n  - Name: echo\n    Privilege: !None\n    Detail: !Command\n      Cmd: \"echo hello\"\n",
+        let state = DesiredState::from_raw_yaml(
+            "Attributes:\n  - Name: echo\n    Become: !None\n    Detail: !Command\n      Cmd: \"echo hello\"\n",
         )
         .unwrap();
-        let mut task = RegentTask::from(builder, state, Job::Assess);
+        let mut task = RegentTask::from(builder, state, Mode::Assess);
         let (sink, live) = reporter.start_live();
         task.enable_live(Some(sink));
         let result = task.run(None).await;

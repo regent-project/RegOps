@@ -1,6 +1,6 @@
-//! Live view of a pass (`[Regency] live`): updates are streamed to the endpoint
+//! Live view of a pass (`[Regency] live`): updates are streamed to the agent gateway
 //! while the pass runs (`ReportLive`, best effort) and kept in a bounded
-//! [`RunLog`] sent with the outcome.
+//! [`RunLog`] sent with the report.
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::config::RegencyConfig;
 
 /// Updates waiting for the forwarder (the pass never waits: beyond it, dropped).
 const SINK_CAPACITY: usize = 4096;
-/// Batches waiting for the endpoint (beyond it, dropped).
+/// Batches waiting for the agent gateway (beyond it, dropped).
 const BATCH_QUEUE: usize = 64;
 /// A batch is sent when it holds this many updates…
 const BATCH_MAX: usize = 128;
@@ -107,7 +107,7 @@ async fn collect(
     log
 }
 
-/// Hand the batch to the sender, or drop it if the endpoint does not keep up.
+/// Hand the batch to the sender, or drop it if the agent gateway does not keep up.
 fn flush(batches: Option<&mpsc::Sender<ReportLiveRequest>>, batch: &mut ReportLiveRequest) {
     if batch.updates().is_empty() {
         return;
@@ -121,7 +121,7 @@ fn flush(batches: Option<&mpsc::Sender<ReportLiveRequest>>, batch: &mut ReportLi
 }
 
 /// One `ReportLive` call for the whole pass; any failure ends the live view of
-/// this pass (the outcome and its log still go through the spool).
+/// this pass (the report and its log still go through the spool).
 async fn send(config: RegencyConfig, host_id: String, batches: mpsc::Receiver<ReportLiveRequest>) {
     let result = async {
         let identity = tls::client_identity(&config, &host_id).await?;

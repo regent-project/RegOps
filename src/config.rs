@@ -8,7 +8,7 @@ use std::time::Duration;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RegOpsConfig {
-    /// Where outcomes go: nowhere (standalone, default) or to regency. A top-level
+    /// Where reports go: nowhere (standalone, default) or to regency. A top-level
     /// key: in the TOML file it must come before the first `[Section]`.
     #[serde(default)]
     pub reporting: Reporting,
@@ -99,7 +99,7 @@ pub struct GitConfig {
     pub repo: Option<String>,
     pub branch: String,
     pub local_path: String,
-    pub expected_state_path: String,
+    pub desired_state_path: String,
     pub auth: Option<AuthMode>,
 }
 
@@ -149,16 +149,16 @@ fn default_true() -> bool {
     true
 }
 
-/// Reporting outcomes to regency's endpoint (gRPC over mTLS).
+/// Sending reports to regency's agent gateway (gRPC over mTLS).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RegencyConfig {
     /// Endpoint URL, e.g. "https://regency.example.com:8443".
     pub endpoint: String,
     /// Host id; default: the hostname.
     pub host_id: Option<String>,
-    /// TLS name expected in the endpoint's certificate; default: the URL's host.
+    /// TLS name expected in the agent gateway's certificate; default: the URL's host.
     pub server_name: Option<String>,
-    /// CA certificate(s), PEM, that signed the endpoint's server certificate.
+    /// CA certificate(s), PEM, that signed the agent gateway's server certificate.
     pub ca_cert_path: String,
     /// How this host gets its client certificate.
     #[serde(default)]
@@ -176,27 +176,27 @@ pub struct RegencyConfig {
     /// BuiltInCa: renew the certificate when it expires within this delay.
     #[serde(default = "default_renew_before_sec")]
     pub renew_before_sec: u64,
-    /// Outcomes are kept here until the endpoint accepted them.
+    /// Reports are kept here until the agent gateway accepted them.
     #[serde(default = "default_spool_dir")]
     pub spool_dir: String,
-    /// Bound of the spool: beyond it, the oldest unsent outcomes are dropped.
+    /// Bound of the spool: beyond it, the oldest unsent reports are dropped.
     #[serde(default = "default_spool_max_entries")]
     pub spool_max_entries: usize,
-    /// Delay before retrying after the endpoint could not be reached.
+    /// Delay before retrying after the agent gateway could not be reached.
     #[serde(default = "default_retry_interval_sec")]
     pub retry_interval_sec: u64,
-    /// Timeout of one call to the endpoint.
+    /// Timeout of one call to the agent gateway.
     #[serde(default = "default_request_timeout_sec")]
     pub request_timeout_sec: u64,
-    /// Stream the live view of each pass to the endpoint while it runs (best
+    /// Stream the live view of each pass to the agent gateway while it runs (best
     /// effort, never slows the pass down).
     #[serde(default = "default_live")]
     pub live: bool,
-    /// Size limit (bytes, estimate) of the log of a pass sent with its outcome;
+    /// Size limit (bytes, estimate) of the log of a pass sent with its report;
     /// 0 = no log. regency may crop it further to its own setting.
     #[serde(default = "default_run_log_max_bytes")]
     pub run_log_max_bytes: u64,
-    /// Labels of this host, sent with every outcome: regency puts the host in
+    /// Labels of this host, sent with every report: regency puts the host in
     /// the inventories (and assignments) they select.
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,

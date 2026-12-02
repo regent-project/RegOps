@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use crate::common::PackageFormat;
 use crate::config::AutoUpdateConfig;
 
-/// Outcome of a self-update attempt.
+/// Report of a self-update attempt.
 pub enum UpdateOutcome {
     /// No update available; the current version is up to date.
     UpToDate,
