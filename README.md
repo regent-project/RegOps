@@ -7,6 +7,7 @@ A lightweight GitOps agent written in Rust and built on top of the `regent-sdk` 
 * **Decentralized Configuration Management:** Hosts independently manage and apply their own configurations, combining autonomous local execution with the control, version history, and auditability of a central Git repository.
 * **System Service Native:** Full systemd integration for seamless background execution, enabling easy startup, shutdown, and persistence (`systemctl start regops`).
 * **Standardized Logging:** Automatic log capture via systemd (`journalctl -u regops`), removing the need for manual file management.
+* **Two automation engines:** the desired state file holds regent-sdk attributes (Regent) or an Ansible role stack, run on localhost by `ansible-playbook` (see below).
 * **Self-Update:** Optional auto-update from GitHub releases. When enabled, the agent periodically checks for new releases, downloads the appropriate package (.deb or .rpm), installs it, and restarts automatically.
 
 ## The reconciliation loop (dead simple)
@@ -82,6 +83,39 @@ When `auto_update` is `true`, an `[AutoUpdate]` section is required. The agent c
 
 `auto_update` defaults to `false` when omitted, so existing configurations are unaffected.
 
+
+### Ansible desired states
+
+The file at `desired_state_path` holds either regent-sdk attributes (as before)
+or an Ansible role stack; the engine follows the file:
+
+```yaml
+# desired_state.yaml
+!Ansible
+Path: ansible          # folder holding roles/ and requirements.yml (default: the repository's root)
+Stack:                 # roles run in this order; vars merged shallow, last wins (as Ansible does)
+  - Role: baseline
+    Vars: { ntp_servers: [ntp1.example.com] }
+  - Role: nginx
+    Vars: { nginx_port: 8080 }
+```
+
+Each pass runs the play on localhost from the local clone, at the commit just
+pulled: `Assess` in check mode (`--check --diff`; tasks check mode cannot run,
+such as `command` / `shell`, make the pass *partially assessed*), `Apply` as a
+normal run. Facts are always gathered; roles declare their own `become:`
+(the regops user needs non-interactive sudo, as for Regent states).
+`requirements.yml` is installed once per commit; pinning and signatures are up
+to the repository. It needs `ansible-core` (2.15 or later) on the host (a
+recommended package of the deb and rpm). Optional settings:
+
+```toml
+[Ansible]
+# program_dir = "/usr/bin"                    # default: PATH
+cache_dir = "/var/lib/regops/ansible-cache"   # mirror of the clone, prepared commits
+cache_revisions = 4
+cancel_grace_sec = 30
+```
 
 ### Reporting to regency
 

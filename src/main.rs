@@ -10,6 +10,7 @@ mod config;
 mod git;
 mod reporting;
 mod run;
+mod state;
 #[cfg(windows)]
 mod winservice;
 

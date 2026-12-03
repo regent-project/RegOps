@@ -30,6 +30,14 @@ auto_update = false
 # shared_timeout_sec = 60
 # exclusive_timeout_sec = 300
 
+# Ansible desired states (desired_state_path holding `!Ansible` with a role
+# Stack): needs ansible-core. Defaults shown.
+# [Ansible]
+# program_dir = "/usr/bin"
+# cache_dir = "/var/lib/regops/ansible-cache"
+# cache_revisions = 4
+# cancel_grace_sec = 30
+
 # [AutoUpdate]
 # github_api_url = "https://api.github.com/repos/regent-project/regops/releases/latest"
 # check_interval_sec = 3600

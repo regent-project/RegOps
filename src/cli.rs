@@ -178,6 +178,7 @@ pub fn config_init(
         host_lock: HostLockConfig::default(),
         reporting: crate::common::Reporting::None,
         regency: None,
+        ansible: crate::config::AnsibleConfig::default(),
     };
 
     let toml_string = toml::to_string(&config).unwrap_or_else(|e| {

@@ -3,13 +3,15 @@ use regent_sdk::hosts::live::RunLog;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::state::compliance::HostStatus;
 use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
-use regent_sdk::{DesiredState, RegentError};
+use regent_sdk::RegentError;
+use regent_sdk::engine::EngineState;
 use tracing::{error, info, span, warn};
 
 use crate::common::{GitAuthentication, RunningMode, init_tracing};
 use crate::config::{RegOpsConfig, load_config};
 use crate::git::{clone_fresh, git_pull, head_commit, local_repo_matches_expected};
 use crate::reporting::{Reporter, StateSource};
+use crate::state::RepoState;
 
 pub async fn run_once(config_path: &str) -> Result<(), String> {
     let config = match load_config(config_path) {
@@ -77,13 +79,15 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
         }
     };
 
-    let desired_state = match DesiredState::from_raw_yaml(&desired_state_description) {
+    let repo_state = match RepoState::parse(&desired_state_description) {
         Ok(state) => state,
         Err(error_detail) => {
-            error!("Wrong yaml content : {:?}", error_detail);
-            return Err(format!("Invalid desired state YAML: {:?}", error_detail));
+            error!("Wrong yaml content : {}", error_detail);
+            return Err(format!("Invalid desired state YAML: {}", error_detail));
         }
     };
+    let revision = head_commit(&config.git.local_path);
+    let desired_state = repo_state.engine_state(&config.git.local_path, revision.as_deref())?;
 
     let host_id = config.host_id(&hostname);
     let reporter = match config.regency_reporting() {
@@ -91,7 +95,7 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
         None => None,
     };
 
-    let source = state_source(&config, &desired_state);
+    let source = state_source(&config, &repo_state, revision);
     let (result, run_log) = run_task(&config, &host_id, desired_state, reporter.as_deref()).await;
     log_outcome(&result);
     if let Some(reporter) = &reporter {
@@ -154,15 +158,17 @@ pub async fn perform_compliance_pass(
         }
     };
 
-    let desired_state = match DesiredState::from_raw_yaml(&desired_state_description) {
+    let repo_state = match RepoState::parse(&desired_state_description) {
         Ok(state) => state,
         Err(error_detail) => {
-            error!("Wrong yaml content : {:?}", error_detail);
-            return Err(format!("Invalid desired state YAML: {:?}", error_detail));
+            error!("Wrong yaml content : {}", error_detail);
+            return Err(format!("Invalid desired state YAML: {}", error_detail));
         }
     };
+    let revision = head_commit(&config.git.local_path);
+    let desired_state = repo_state.engine_state(&config.git.local_path, revision.as_deref())?;
 
-    let source = state_source(config, &desired_state);
+    let source = state_source(config, &repo_state, revision);
     let (result, run_log) = run_task(config, host_id, desired_state, reporter).await;
     log_outcome(&result);
     if let Some(reporter) = reporter {
@@ -178,7 +184,7 @@ pub async fn perform_compliance_pass(
 async fn run_task(
     config: &RegOpsConfig,
     host_id: &str,
-    desired_state: DesiredState,
+    desired_state: EngineState,
     reporter: Option<&Reporter>,
 ) -> (RegentTaskReport, Option<RunLog>) {
     // We expect the user which runs Regops to have required permissions with
@@ -194,6 +200,7 @@ async fn run_task(
         RunningMode::Apply => Mode::Apply,
     };
     let mut task = RegentTask::from(managed_host_builder, desired_state, job);
+    task.set_engine_settings(config.ansible.engine_settings());
     let Some(reporter) = reporter else {
         return (task.run(None).await, None);
     };
@@ -214,6 +221,10 @@ fn log_outcome(result: &RegentTaskReport) {
             HostStatus::Remediated => info!("Desired state applied"),
             HostStatus::Failed => warn!("Failed to apply the desired state"),
             HostStatus::Cancelled => warn!("Pass cancelled"),
+            HostStatus::PartiallyAssessed => warn!(
+                unchecked = ?status.unchecked(),
+                "Nothing to change found, but some tasks could not be checked (check mode)"
+            ),
         },
         Err(RegentError::HostBusy(details)) => {
             info!(
@@ -227,13 +238,13 @@ fn log_outcome(result: &RegentTaskReport) {
 
 /// What regency is told about the desired state of a pass (D28): the
 /// repository, branch, file and commit it comes from, and its content.
-fn state_source(config: &RegOpsConfig, desired_state: &DesiredState) -> StateSource {
+fn state_source(config: &RegOpsConfig, state: &RepoState, revision: Option<String>) -> StateSource {
     StateSource {
-        revision: head_commit(&config.git.local_path),
+        revision,
         repo: config.git.repo.clone().map(|r| redact_url(&r)).unwrap_or_default(),
         branch: config.git.branch.clone(),
         path: config.git.desired_state_path.clone(),
-        desired_state_json: serde_json::to_string(desired_state).ok(),
+        desired_state_json: state.to_json(),
     }
 }
 

@@ -20,6 +20,71 @@ pub struct RegOpsConfig {
     pub host_lock: HostLockConfig,
     /// Required when `Reporting = "Regency"`.
     pub regency: Option<RegencyConfig>,
+    /// Running Ansible desired states (all optional).
+    #[serde(default, skip_serializing_if = "AnsibleConfig::is_default")]
+    pub ansible: AnsibleConfig,
+}
+
+/// `[Ansible]`: where regent-sdk's Ansible engine runs from and keeps its
+/// cache. No Galaxy rules: pinning and signatures are left to the
+/// repository's `requirements.yml`.
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnsibleConfig {
+    /// Folder of `ansible-playbook` / `ansible-galaxy` (default: `PATH`).
+    #[serde(default)]
+    pub program_dir: Option<String>,
+    /// Mirror of the repository and prepared revisions (roles, collections
+    /// of `requirements.yml`).
+    #[serde(default = "default_ansible_cache")]
+    pub cache_dir: String,
+    /// Prepared revisions kept.
+    #[serde(default = "default_cache_revisions")]
+    pub cache_revisions: usize,
+    /// How long a stopped pass may take to finish its current task.
+    #[serde(default = "default_cancel_grace")]
+    pub cancel_grace_sec: u64,
+}
+
+fn default_ansible_cache() -> String {
+    "/var/lib/regops/ansible-cache".to_string()
+}
+
+fn default_cache_revisions() -> usize {
+    4
+}
+
+fn default_cancel_grace() -> u64 {
+    30
+}
+
+impl Default for AnsibleConfig {
+    fn default() -> Self {
+        Self {
+            program_dir: None,
+            cache_dir: default_ansible_cache(),
+            cache_revisions: default_cache_revisions(),
+            cancel_grace_sec: default_cancel_grace(),
+        }
+    }
+}
+
+impl AnsibleConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn engine_settings(&self) -> regent_sdk::engine::EngineSettings {
+        regent_sdk::engine::EngineSettings {
+            ansible: regent_sdk::engine::ansible::AnsibleSettings {
+                program_dir: self.program_dir.as_ref().map(std::path::PathBuf::from),
+                cache_dir: std::path::PathBuf::from(&self.cache_dir),
+                cache_revisions: self.cache_revisions,
+                cancel_grace: Duration::from_secs(self.cancel_grace_sec),
+                ..Default::default()
+            },
+        }
+    }
 }
 
 impl RegOpsConfig {
