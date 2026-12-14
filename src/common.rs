@@ -85,7 +85,10 @@ pub fn state_dir() -> std::path::PathBuf {
 pub fn default_config_path() -> String {
     #[cfg(windows)]
     {
-        state_dir().join("config.toml").to_string_lossy().to_string()
+        state_dir()
+            .join("config.toml")
+            .to_string_lossy()
+            .to_string()
     }
     #[cfg(not(windows))]
     {

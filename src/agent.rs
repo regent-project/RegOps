@@ -1,0 +1,662 @@
+//! Desired state from regency and work from regency (`[Regency]`
+//! `state_source = "Regency"`, `accept_tasks`).
+//!
+//! - **State:** the agent gateway streams the assignments selecting this
+//!   host (`WatchDesiredState`). The last state received is kept on disk
+//!   and applied while regency is unreachable; each assignment is a pass of
+//!   its own, reported with its assignment and revision.
+//! - **Channel:** regency's tasks (ad hoc runs, schedules, REPL) come on a
+//!   long-lived `Channel`, run here as `RegentTask`s, and their reports go
+//!   through the spool like a pass's. Work is remembered by key for a day,
+//!   so a task sent twice runs once.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use regent_sdk::RegentError;
+use regent_sdk::engine::EngineState;
+use regent_sdk::proto::grpc::reporting::reporting_client::ReportingClient;
+use regent_sdk::proto::{
+    AgentMessage, DesiredStateUpdate, GatewayMessage, ReporterInfo, WatchDesiredStateRequest,
+};
+use regent_sdk::task::{CancellationToken, Mode, RegentTaskReport};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tracing::{debug, error, info, warn};
+
+use crate::config::{RegOpsConfig, RegencyConfig};
+use crate::reporting::{Reporter, StateSource, tls};
+use crate::run::{TaskRun, log_outcome, run_task_with};
+
+/// How long a task key is remembered after it is done.
+const KEY_MEMORY: Duration = Duration::from_secs(24 * 3600);
+const RECONNECT_MIN: Duration = Duration::from_secs(2);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
+
+/// The desired state regency sent last (`state_file`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoredState {
+    pub effective_revision: String,
+    pub assignments: Vec<StoredAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<StoredPause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredAssignment {
+    pub assignment: String,
+    pub revision: String,
+    /// `EngineState`, regent-sdk serde JSON.
+    pub engine_state: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredPause {
+    pub reason: String,
+    pub by: String,
+    /// Unix seconds; `None`: until resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+impl StoredPause {
+    pub fn is_active(&self, now: i64) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+}
+
+impl StoredState {
+    /// The state of an update. An assignment this regent-sdk cannot decode
+    /// keeps its previous state (`previous`), if any, and is returned in
+    /// the second list with the reason.
+    pub fn from_update(
+        update: &DesiredStateUpdate,
+        previous: Option<&StoredState>,
+    ) -> (Self, Vec<(String, String, String)>) {
+        let mut assignments = Vec::new();
+        let mut not_understood = Vec::new();
+        for assignment in update.assignments() {
+            let reference = assignment.assignment().to_string();
+            let revision = assignment.revision().to_string();
+            let json = assignment.engine_state_json().to_string();
+            let decoded = serde_json::from_str::<EngineState>(&json)
+                .and_then(|_| serde_json::from_str::<serde_json::Value>(&json))
+                .map_err(|e| e.to_string());
+            match decoded {
+                Ok(engine_state) => assignments.push(StoredAssignment {
+                    assignment: reference,
+                    revision,
+                    engine_state,
+                }),
+                Err(reason) => {
+                    if let Some(kept) = previous
+                        .into_iter()
+                        .flat_map(|p| &p.assignments)
+                        .find(|a| a.assignment == reference)
+                    {
+                        assignments.push(kept.clone());
+                    }
+                    not_understood.push((reference, revision, reason));
+                }
+            }
+        }
+        let pause = update.has_pause().then(|| {
+            let pause = update.pause();
+            StoredPause {
+                reason: pause.reason().to_string(),
+                by: pause.by().to_string(),
+                until: Some(pause.until()).filter(|until| *until > 0),
+            }
+        });
+        (
+            Self {
+                effective_revision: update.effective_revision().to_string(),
+                assignments,
+                pause,
+            },
+            not_understood,
+        )
+    }
+}
+
+/// The stored state and its file.
+pub struct Store {
+    path: String,
+    current: watch::Sender<Option<StoredState>>,
+}
+
+impl Store {
+    /// Load the last state (a missing or unreadable file: none yet).
+    pub fn open(path: &str) -> Arc<Self> {
+        let state = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<StoredState>(&bytes) {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    warn!(path, error = %e, "Unreadable stored desired state ignored");
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        if let Some(state) = &state {
+            info!(
+                revision = %state.effective_revision,
+                assignments = state.assignments.len(),
+                "Applying the last desired state received from regency until it answers"
+            );
+        }
+        Arc::new(Self {
+            path: path.to_string(),
+            current: watch::channel(state).0,
+        })
+    }
+
+    pub fn get(&self) -> Option<StoredState> {
+        self.current.borrow().clone()
+    }
+
+    fn save(&self, state: StoredState) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+        let path = std::path::Path::new(&self.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, bytes)
+            .and_then(|()| std::fs::rename(&temporary, path))
+            .map_err(|e| format!("Failed to write {}: {e}", self.path))?;
+        self.current.send_replace(Some(state));
+        Ok(())
+    }
+}
+
+fn reporter_info() -> ReporterInfo {
+    let mut reporter = ReporterInfo::new();
+    reporter.set_agent("regops");
+    reporter.set_agent_version(env!("CARGO_PKG_VERSION"));
+    reporter.set_sdk_version(regent_sdk::VERSION);
+    reporter
+}
+
+fn backoff(delay: Duration) -> Duration {
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_millis()))
+        .unwrap_or(0);
+    delay + Duration::from_millis(jitter % (delay.as_millis() as u64 / 4 + 1))
+}
+
+/// Follow the desired state regency streams, forever.
+pub async fn watch_state(
+    config: RegencyConfig,
+    host_id: String,
+    store: Arc<Store>,
+    reporter: Arc<Reporter>,
+) {
+    let mut delay = RECONNECT_MIN;
+    loop {
+        let started = Instant::now();
+        let result = async {
+            let identity = tls::client_identity(&config, &host_id).await?;
+            let channel = tls::channel_with_timeout(&config, Some(identity), None).await?;
+            let mut request = WatchDesiredStateRequest::new();
+            if let Some(state) = store.get() {
+                request.set_effective_revision(state.effective_revision.as_str());
+            }
+            let mut reporter_info = reporter_info();
+            for (key, value) in &config.labels {
+                reporter_info
+                    .labels_mut()
+                    .insert(key.as_str(), value.as_str());
+            }
+            request.set_reporter(reporter_info);
+            let mut stream = ReportingClient::new(channel)
+                .watch_desired_state(request)
+                .await
+                .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
+                .into_inner();
+            info!("Following the desired state regency sends");
+            while let Some(update) = stream
+                .message()
+                .await
+                .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
+            {
+                apply_update(&update, &store, &reporter, &host_id);
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        match result {
+            Ok(()) => info!("regency ended the desired state stream; reconnecting"),
+            Err(details) => warn!(
+                details,
+                "Desired state stream from regency lost; reconnecting"
+            ),
+        }
+        if started.elapsed() > RECONNECT_MAX {
+            delay = RECONNECT_MIN;
+        }
+        tokio::time::sleep(backoff(delay)).await;
+        delay = (delay * 2).min(RECONNECT_MAX);
+    }
+}
+
+fn apply_update(update: &DesiredStateUpdate, store: &Store, reporter: &Reporter, host_id: &str) {
+    let previous = store.get();
+    let (state, not_understood) = StoredState::from_update(update, previous.as_ref());
+    for (assignment, revision, reason) in not_understood {
+        // shown in regency: this host needs a newer regops
+        error!(
+            assignment,
+            reason, "Desired state not understood by this regops, keeping the previous one"
+        );
+        let now = chrono::Utc::now();
+        let result = RegentTaskReport::from(
+            format!("state:{host_id}:{assignment}:{revision}"),
+            host_id.to_string(),
+            Mode::Assess,
+            now,
+            now,
+            Err(RegentError::StateNotUnderstood(format!(
+                "regops {} (regent-sdk {}): {reason}",
+                env!("CARGO_PKG_VERSION"),
+                regent_sdk::VERSION
+            ))),
+        );
+        let source = StateSource {
+            assignment: Some((assignment, revision)),
+            ..StateSource::default()
+        };
+        if let Err(details) = reporter.record(&result, &source, None) {
+            warn!(details, "Failed to spool the report");
+        }
+    }
+    info!(
+        revision = %state.effective_revision,
+        assignments = state.assignments.len(),
+        paused = state.pause.is_some(),
+        "Desired state received from regency"
+    );
+    if let Err(details) = store.save(state) {
+        error!(details, "Failed to keep the desired state");
+    }
+}
+
+/// One pass per assignment of the stored state (none yet: nothing to do).
+pub async fn regency_pass(
+    config: &RegOpsConfig,
+    host_id: &str,
+    store: &Store,
+    reporter: &Reporter,
+) -> Result<(), String> {
+    let Some(state) = store.get() else {
+        info!("No desired state received from regency yet, nothing to apply");
+        return Ok(());
+    };
+    let now = chrono::Utc::now().timestamp();
+    let pause = state.pause.as_ref().filter(|p| p.is_active(now));
+    for assignment in &state.assignments {
+        let engine_state: EngineState = serde_json::from_value(assignment.engine_state.clone())
+            .map_err(|e| format!("Stored state of {} unreadable: {e}", assignment.assignment))?;
+        let mut run = TaskRun::pass(config);
+        if let Some(pause) = pause
+            && run.mode == Mode::Apply
+        {
+            // like a scheduled Apply on a paused host: only its drift shows
+            info!(assignment = %assignment.assignment, reason = %pause.reason, by = %pause.by, "Host paused in regency: assessing only");
+            run.mode = Mode::Assess;
+        }
+        let (result, run_log) =
+            run_task_with(config, host_id, engine_state, Some(reporter), run).await;
+        log_outcome(&result);
+        let source = StateSource {
+            assignment: Some((assignment.assignment.clone(), assignment.revision.clone())),
+            desired_state_json: Some(assignment.engine_state.to_string()),
+            ..StateSource::default()
+        };
+        reporter.record(&result, &source, run_log.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Work keys in progress and done (a task sent twice runs once).
+#[derive(Default)]
+struct Memory {
+    running: HashMap<String, CancellationToken>,
+    done: HashMap<String, Instant>,
+}
+
+impl Memory {
+    fn forget_old(&mut self) {
+        self.done.retain(|_, at| at.elapsed() < KEY_MEMORY);
+    }
+}
+
+struct Channel {
+    config: RegOpsConfig,
+    regency: RegencyConfig,
+    host_id: String,
+    reporter: Arc<Reporter>,
+    memory: Mutex<Memory>,
+    /// The open channel's sender (`None` between connections: answers then
+    /// go with the next `Hello`).
+    out: Mutex<Option<mpsc::Sender<AgentMessage>>>,
+    slots: Arc<Semaphore>,
+}
+
+/// Keep the agent channel open, forever.
+pub async fn serve_channel(
+    config: RegOpsConfig,
+    regency: RegencyConfig,
+    host_id: String,
+    reporter: Arc<Reporter>,
+) {
+    let slots = Arc::new(Semaphore::new(regency.task_concurrency.max(1) as usize));
+    let channel = Arc::new(Channel {
+        config,
+        regency,
+        host_id,
+        reporter,
+        memory: Mutex::default(),
+        out: Mutex::default(),
+        slots,
+    });
+    let mut delay = RECONNECT_MIN;
+    loop {
+        let started = Instant::now();
+        match channel.clone().session().await {
+            Ok(()) => info!("regency closed the agent channel; reconnecting"),
+            Err(details) => warn!(details, "Agent channel to regency lost; reconnecting"),
+        }
+        *channel.out.lock().expect("out lock") = None;
+        if started.elapsed() > RECONNECT_MAX {
+            delay = RECONNECT_MIN;
+        }
+        tokio::time::sleep(backoff(delay)).await;
+        delay = (delay * 2).min(RECONNECT_MAX);
+    }
+}
+
+fn accepted(key: &str, already_done: bool) -> AgentMessage {
+    let mut accepted = regent_sdk::proto::Accepted::new();
+    accepted.set_key(key);
+    accepted.set_already_done(already_done);
+    let mut message = AgentMessage::new();
+    message.set_accepted(accepted);
+    message
+}
+
+fn refused(key: &str, reason: regent_sdk::proto::refused::Reason, text: &str) -> AgentMessage {
+    let mut refused = regent_sdk::proto::Refused::new();
+    refused.set_key(key);
+    refused.set_reason(reason);
+    refused.set_message(text);
+    let mut message = AgentMessage::new();
+    message.set_refused(refused);
+    message
+}
+
+fn done(key: &str) -> AgentMessage {
+    let mut done = regent_sdk::proto::Done::new();
+    done.set_key(key);
+    let mut message = AgentMessage::new();
+    message.set_done(done);
+    message
+}
+
+impl Channel {
+    async fn session(self: Arc<Self>) -> Result<(), String> {
+        let identity = tls::client_identity(&self.regency, &self.host_id).await?;
+        let transport = tls::channel_with_timeout(&self.regency, Some(identity), None).await?;
+        let (tx, rx) = mpsc::channel(64);
+        let mut hello = regent_sdk::proto::Hello::new();
+        hello.set_reporter(reporter_info());
+        hello.set_accepts_tasks(self.regency.accept_tasks);
+        hello.set_accepts_raw(false);
+        hello.set_concurrency(self.regency.task_concurrency);
+        {
+            let mut memory = self.memory.lock().expect("memory lock");
+            memory.forget_old();
+            for key in memory.running.keys() {
+                hello.in_flight_mut().push(key.as_str());
+            }
+            for key in memory.done.keys() {
+                hello.recently_done_mut().push(key.as_str());
+            }
+        }
+        let mut message = AgentMessage::new();
+        message.set_hello(hello);
+        tx.send(message).await.map_err(|e| e.to_string())?;
+        let mut incoming = ReportingClient::new(transport)
+            .channel(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
+            .into_inner();
+        *self.out.lock().expect("out lock") = Some(tx);
+        info!(
+            accept_tasks = self.regency.accept_tasks,
+            "Agent channel to regency open"
+        );
+        while let Some(message) = incoming
+            .message()
+            .await
+            .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
+        {
+            self.clone().handle(message).await;
+        }
+        Ok(())
+    }
+
+    async fn send(&self, message: AgentMessage) {
+        let out = self.out.lock().expect("out lock").clone();
+        if let Some(out) = out
+            && out.send(message).await.is_err()
+        {
+            debug!("Agent channel closed, the answer goes with the next Hello");
+        }
+    }
+
+    async fn handle(self: Arc<Self>, message: GatewayMessage) {
+        use regent_sdk::proto::refused::Reason;
+        if message.has_cancel() {
+            let key = message.cancel().key().to_string();
+            if let Some(token) = self.memory.lock().expect("memory lock").running.get(&key) {
+                info!(job_id = %key, "Task cancelled by regency");
+                token.cancel();
+            }
+            return;
+        }
+        if message.has_run_raw() {
+            let key = message.run_raw().key().to_string();
+            self.send(refused(
+                &key,
+                Reason::NotAllowed,
+                "raw REPL commands are not supported by this regops",
+            ))
+            .await;
+            return;
+        }
+        if !message.has_run_task() {
+            return;
+        }
+        let task = message.run_task();
+        let key = task.key().to_string();
+        let (is_done, is_running) = {
+            let memory = self.memory.lock().expect("memory lock");
+            (
+                memory.done.contains_key(&key),
+                memory.running.contains_key(&key),
+            )
+        };
+        if is_done {
+            self.send(accepted(&key, true)).await;
+            self.send(done(&key)).await;
+            return;
+        }
+        if is_running {
+            self.send(accepted(&key, false)).await;
+            return;
+        }
+        if !self.regency.accept_tasks {
+            self.send(refused(
+                &key,
+                Reason::NotAllowed,
+                "this host does not accept tasks from regency (accept_tasks = false)",
+            ))
+            .await;
+            return;
+        }
+        let mode = match task.mode().to_string().as_str() {
+            "Assess" => Mode::Assess,
+            "Apply" => Mode::Apply,
+            other => {
+                self.send(refused(
+                    &key,
+                    Reason::Invalid,
+                    &format!("unknown mode {other}"),
+                ))
+                .await;
+                return;
+            }
+        };
+        let engine_state =
+            match serde_json::from_str::<EngineState>(&task.engine_state_json().to_string()) {
+                Ok(state) => state,
+                Err(e) => {
+                    self.send(refused(
+                        &key,
+                        Reason::NotUnderstood,
+                        &format!(
+                            "regops {} (regent-sdk {}) cannot read this desired state: {e}",
+                            env!("CARGO_PKG_VERSION"),
+                            regent_sdk::VERSION
+                        ),
+                    ))
+                    .await;
+                    return;
+                }
+            };
+        let assignment = Some(task.assignment().to_string())
+            .filter(|a| !a.is_empty())
+            .map(|a| (a, task.revision().to_string()));
+        let live = task.live();
+        let cancel = CancellationToken::new();
+        self.memory
+            .lock()
+            .expect("memory lock")
+            .running
+            .insert(key.clone(), cancel.clone());
+        self.send(accepted(&key, false)).await;
+        tokio::spawn(async move {
+            let _slot = self.slots.clone().acquire_owned().await;
+            info!(job_id = %key, ?mode, "Running a task from regency");
+            let run = TaskRun {
+                mode,
+                key: Some(key.clone()),
+                cancel: Some(cancel),
+                live,
+            };
+            let state_json = serde_json::to_string(&engine_state).ok();
+            let (result, run_log) = run_task_with(
+                &self.config,
+                &self.host_id,
+                engine_state,
+                Some(&self.reporter),
+                run,
+            )
+            .await;
+            log_outcome(&result);
+            let source = StateSource {
+                assignment,
+                desired_state_json: state_json,
+                ..StateSource::default()
+            };
+            if let Err(details) = self.reporter.record(&result, &source, run_log.as_ref()) {
+                error!(job_id = %key, details, "Failed to spool a task's report");
+            }
+            // Done = its report is in regency (the runner acks then)
+            let retry = Duration::from_secs(self.regency.retry_interval_sec.max(1));
+            while let Err(details) = self.reporter.flush().await {
+                debug!(job_id = %key, details, "Report not sent yet, retrying");
+                tokio::time::sleep(retry).await;
+            }
+            {
+                let mut memory = self.memory.lock().expect("memory lock");
+                memory.running.remove(&key);
+                memory.done.insert(key.clone(), Instant::now());
+            }
+            self.send(done(&key)).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(assignments: &[(&str, &str, &str)], pause: Option<i64>) -> DesiredStateUpdate {
+        let mut update = DesiredStateUpdate::new();
+        update.set_effective_revision("e1");
+        for (reference, revision, json) in assignments {
+            let mut assignment = regent_sdk::proto::AssignmentState::new();
+            assignment.set_assignment(*reference);
+            assignment.set_revision(*revision);
+            assignment.set_engine_state_json(*json);
+            update.assignments_mut().push(assignment);
+        }
+        if let Some(until) = pause {
+            let mut proto = regent_sdk::proto::Pause::new();
+            proto.set_reason("hotfix");
+            proto.set_by("User::\"alice\"");
+            proto.set_until(until);
+            update.set_pause(proto);
+        }
+        update
+    }
+
+    const EMPTY: &str = r#"{"Embedded":{"Attributes":[]}}"#;
+
+    #[test]
+    fn an_assignment_this_regops_cannot_read_keeps_its_last_state() {
+        let (first, unknown) = StoredState::from_update(
+            &update(&[("git/web", "r1", EMPTY), ("git/db", "d1", EMPTY)], None),
+            None,
+        );
+        assert!(unknown.is_empty());
+        assert_eq!(first.assignments.len(), 2);
+        let newer = r#"{"Embedded":{"Attributes":[{"Detail":{"FromTheFuture":{}}}]}}"#;
+        let (second, unknown) = StoredState::from_update(
+            &update(
+                &[("git/web", "r2", newer), ("git/db", "d2", EMPTY)],
+                Some(0),
+            ),
+            Some(&first),
+        );
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].0, "git/web");
+        let revisions: Vec<(&str, &str)> = second
+            .assignments
+            .iter()
+            .map(|a| (a.assignment.as_str(), a.revision.as_str()))
+            .collect();
+        assert_eq!(revisions, [("git/web", "r1"), ("git/db", "d2")]);
+        let pause = second.pause.unwrap();
+        assert_eq!(pause.until, None);
+        assert!(pause.is_active(i64::MAX));
+    }
+
+    #[test]
+    fn the_state_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("regops-state-{}", std::process::id()));
+        let path = dir.join("state.json").to_string_lossy().to_string();
+        let store = Store::open(&path);
+        assert!(store.get().is_none());
+        let (state, _) =
+            StoredState::from_update(&update(&[("git/web", "r1", EMPTY)], Some(10)), None);
+        store.save(state.clone()).unwrap();
+        assert_eq!(Store::open(&path).get(), Some(state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

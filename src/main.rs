@@ -3,6 +3,7 @@ use tokio::time::{Duration, sleep};
 use tracing::{Instrument, error, info, span, warn};
 use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
+mod agent;
 mod auto_update;
 mod cli;
 mod common;
@@ -243,16 +244,23 @@ async fn run(config_path: &str) -> Result<(), String> {
     // Right after installation, the repository might not be configured yet.
     // Treat that as a startup error like any other: it gets logged and
     // retried, and re-reading the config file on each retry means a
-    // repository added later is picked up without a restart.
-    let repo = match &config.git.repo {
-        Some(repo) => repo.clone(),
-        None => {
+    // repository added later is picked up without a restart. A desired state
+    // from regency needs none.
+    let from_regency = config.regency_state().is_some();
+    let repo = match (&config.git.repo, from_regency) {
+        (Some(repo), false) => repo.clone(),
+        (_, true) => String::new(),
+        (None, false) => {
             warn!("No repository url set yet");
             return Err("No git repository configured (git.repo is unset)".to_string());
         }
     };
 
-    info!("Git repository : {}", repo);
+    if from_regency {
+        info!("Desired state : from regency");
+    } else {
+        info!("Git repository : {}", repo);
+    }
     info!("Running mode : {:?}", config.behavior.mode);
 
     let auth = config.authentication_mode();
@@ -266,13 +274,47 @@ async fn run(config_path: &str) -> Result<(), String> {
         None => None,
     };
     // Stopped when run() returns (e.g. to reload the configuration)
-    let _sender = reporter.clone().map(|reporter| AbortOnDrop(tokio::spawn(reporter.run_sender())));
+    let _sender = reporter
+        .clone()
+        .map(|reporter| AbortOnDrop(tokio::spawn(reporter.run_sender())));
+    // The desired state from regency, and regency's tasks
+    let store = config
+        .regency_state()
+        .map(|regency| agent::Store::open(&regency.state_file));
+    let _watch = match (config.regency_state(), &store, &reporter) {
+        (Some(regency), Some(store), Some(reporter)) => {
+            Some(AbortOnDrop(tokio::spawn(agent::watch_state(
+                regency.clone(),
+                host_id.clone(),
+                store.clone(),
+                reporter.clone(),
+            ))))
+        }
+        _ => None,
+    };
+    let _channel = match (config.regency_reporting(), &reporter) {
+        (Some(regency), Some(reporter)) if regency.accept_tasks => {
+            Some(AbortOnDrop(tokio::spawn(agent::serve_channel(
+                config.clone(),
+                regency.clone(),
+                host_id.clone(),
+                reporter.clone(),
+            ))))
+        }
+        _ => None,
+    };
 
     // Operational loop
     loop {
-        if let Err(details) =
-            perform_compliance_pass(&config, &auth, &repo, &host_id, reporter.as_deref()).await
-        {
+        let pass = match (&store, &reporter) {
+            (Some(store), Some(reporter)) => {
+                agent::regency_pass(&config, &host_id, store, reporter).await
+            }
+            _ => {
+                perform_compliance_pass(&config, &auth, &repo, &host_id, reporter.as_deref()).await
+            }
+        };
+        if let Err(details) = pass {
             error!(
                 details,
                 "Failed to perform compliance pass, will retry next cycle"

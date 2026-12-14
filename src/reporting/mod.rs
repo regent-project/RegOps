@@ -16,10 +16,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use regent_sdk::hosts::live::{LiveSink, RunLog};
 use regent_sdk::proto::grpc::reporting::reporting_client::ReportingClient;
 use regent_sdk::proto::runtime::{Parse, Serialize};
 use regent_sdk::proto::{ReportRunRequest, ReporterInfo};
-use regent_sdk::hosts::live::{LiveSink, RunLog};
 use regent_sdk::task::RegentTaskReport;
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
@@ -39,6 +39,8 @@ pub struct StateSource {
     pub path: String,
     /// The applied `DesiredState`, serde JSON.
     pub desired_state_json: Option<String>,
+    /// D51: the regency assignment the pass checked, and its revision.
+    pub assignment: Option<(String, String)>,
 }
 
 pub struct Reporter {
@@ -84,13 +86,18 @@ impl Reporter {
         if let Some(state) = &source.desired_state_json {
             reporter.set_desired_state_json(state.as_str());
         }
+        if let Some((assignment, revision)) = &source.assignment {
+            reporter.set_assignment(assignment.as_str());
+            reporter.set_assignment_revision(revision.as_str());
+        }
         for (key, value) in &self.config.labels {
             reporter.labels_mut().insert(key.as_str(), value.as_str());
         }
         let mut request = ReportRunRequest::new();
         request.set_report(result.to_proto());
         request.set_reporter(reporter);
-        if let Some(run_log) = run_log.filter(|log| !log.updates().is_empty() || log.is_truncated()) {
+        if let Some(run_log) = run_log.filter(|log| !log.updates().is_empty() || log.is_truncated())
+        {
             request.set_run_log(run_log.to_proto());
         }
         let bytes = request
@@ -202,14 +209,22 @@ mod tests {
         fn new() -> Self {
             let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
             params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            params.distinguished_name.push(rcgen::DnType::CommonName, "regops test CA");
-            Self(rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap())
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "regops test CA");
+            Self(
+                rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
+                    .unwrap(),
+            )
         }
 
         fn leaf(&self, name: &str) -> (String, String) {
             let key = rcgen::KeyPair::generate().unwrap();
             let params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
-            (params.signed_by(&key, &self.0).unwrap().pem(), key.serialize_pem())
+            (
+                params.signed_by(&key, &self.0).unwrap().pem(),
+                key.serialize_pem(),
+            )
         }
 
         fn sign_csr(&self, csr_der: &[u8]) -> String {
@@ -222,6 +237,10 @@ mod tests {
     #[derive(Default)]
     struct Calls {
         reported: Vec<String>,
+        /// assignment of each report (empty: none)
+        assignments: Vec<String>,
+        /// what came on the agent channel: "kind:key"
+        answers: Vec<String>,
         /// (host_id, seq) of each live update received
         live: Vec<(String, u64)>,
         /// number of updates in the run log of each report
@@ -237,8 +256,89 @@ mod tests {
         calls: Arc<Mutex<Calls>>,
     }
 
+    type Stream<T> = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> + Send>>;
+
     #[tonic::async_trait]
     impl Reporting for Collector {
+        type WatchDesiredStateStream = Stream<regent_sdk::proto::DesiredStateUpdate>;
+        type ChannelStream = Stream<regent_sdk::proto::GatewayMessage>;
+
+        async fn watch_desired_state(
+            &self,
+            request: Request<regent_sdk::proto::WatchDesiredStateRequest>,
+        ) -> Result<Response<Self::WatchDesiredStateStream>, Status> {
+            if request.peer_certs().is_none_or(|certs| certs.is_empty()) {
+                return Err(Status::unauthenticated("client certificate required"));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            if request.get_ref().effective_revision() != "e1" {
+                let mut assignment = regent_sdk::proto::AssignmentState::new();
+                assignment.set_assignment("git/web");
+                assignment.set_revision("r1");
+                assignment.set_engine_state_json(r#"{"Embedded":{"Attributes":[]}}"#);
+                let mut update = regent_sdk::proto::DesiredStateUpdate::new();
+                update.set_effective_revision("e1");
+                update.assignments_mut().push(assignment);
+                tx.send(Ok(update)).await.unwrap();
+            }
+            tokio::spawn(async move { tx.closed().await });
+            Ok(Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )))
+        }
+
+        async fn channel(
+            &self,
+            request: Request<tonic::Streaming<regent_sdk::proto::AgentMessage>>,
+        ) -> Result<Response<Self::ChannelStream>, Status> {
+            if request.peer_certs().is_none_or(|certs| certs.is_empty()) {
+                return Err(Status::unauthenticated("client certificate required"));
+            }
+            let mut incoming = request.into_inner();
+            let hello = incoming.message().await?.filter(|m| m.has_hello());
+            let Some(hello) = hello else {
+                return Err(Status::invalid_argument("Hello first"));
+            };
+            assert!(hello.hello().accepts_tasks());
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            // the same task twice: it runs once
+            for _ in 0..2 {
+                let mut task = regent_sdk::proto::RunTask::new();
+                task.set_key("run:c1:web-01:git/web");
+                task.set_mode("Assess");
+                task.set_assignment("git/web");
+                task.set_revision("r1");
+                task.set_engine_state_json(r#"{"Embedded":{"Attributes":[]}}"#);
+                let mut message = regent_sdk::proto::GatewayMessage::new();
+                message.set_run_task(task);
+                tx.send(Ok(message)).await.unwrap();
+            }
+            let calls = self.calls.clone();
+            tokio::spawn(async move {
+                let mut dones = 0;
+                while let Ok(Some(message)) = incoming.message().await {
+                    let (kind, key) = if message.has_accepted() {
+                        ("accepted", message.accepted().key().to_string())
+                    } else if message.has_done() {
+                        dones += 1;
+                        ("done", message.done().key().to_string())
+                    } else if message.has_refused() {
+                        ("refused", message.refused().key().to_string())
+                    } else {
+                        ("other", String::new())
+                    };
+                    calls.lock().unwrap().answers.push(format!("{kind}:{key}"));
+                    if dones == 1 && kind == "done" {
+                        break;
+                    }
+                }
+                drop(tx);
+            });
+            Ok(Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )))
+        }
+
         async fn report_run(
             &self,
             request: Request<ReportRunRequest>,
@@ -248,10 +348,15 @@ mod tests {
             }
             let host_id = request.get_ref().report().host_id().to_string();
             if host_id != "web-01" {
-                return Err(Status::invalid_argument("host_id differs from the identity"));
+                return Err(Status::invalid_argument(
+                    "host_id differs from the identity",
+                ));
             }
             let mut calls = self.calls.lock().unwrap();
             calls.reported.push(host_id);
+            calls
+                .assignments
+                .push(request.get_ref().reporter().assignment().to_string());
             let reporter = request.get_ref().reporter();
             let mut labels: Vec<(String, String)> = reporter
                 .labels()
@@ -259,9 +364,13 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             labels.sort();
-            calls.reporters.push((labels, reporter.source_repo().to_string()));
+            calls
+                .reporters
+                .push((labels, reporter.source_repo().to_string()));
             if request.get_ref().has_run_log() {
-                calls.run_logs.push(request.get_ref().run_log().updates().len());
+                calls
+                    .run_logs
+                    .push(request.get_ref().run_log().updates().len());
             }
             Ok(Response::new(ReportRunResponse::new()))
         }
@@ -290,7 +399,10 @@ mod tests {
             Ok(Response::new(response))
         }
 
-        async fn enroll(&self, request: Request<EnrollRequest>) -> Result<Response<EnrollResponse>, Status> {
+        async fn enroll(
+            &self,
+            request: Request<EnrollRequest>,
+        ) -> Result<Response<EnrollResponse>, Status> {
             if request.get_ref().enrollment_token() != "token-web-01" {
                 return Err(Status::permission_denied("bad token"));
             }
@@ -323,7 +435,11 @@ mod tests {
 
     async fn setup(name: &str, tls_mode: TlsMode) -> Setup {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let dir = std::env::temp_dir().join(format!("regops-report-test-{}-{}", name, std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "regops-report-test-{}-{}",
+            name,
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -338,7 +454,10 @@ mod tests {
             .identity(Identity::from_pem(server_cert, server_key))
             .client_ca_root(Certificate::from_pem(ca.0.pem()))
             .client_auth_optional(true);
-        let collector = Collector { ca: ca.clone(), calls: calls.clone() };
+        let collector = Collector {
+            ca: ca.clone(),
+            calls: calls.clone(),
+        };
         tokio::spawn(
             Server::builder()
                 .tls_config(tls)
@@ -365,8 +484,19 @@ mod tests {
             live: true,
             run_log_max_bytes: 1024 * 1024,
             labels: [("env".to_string(), "prod".to_string())].into(),
+            host_vars: Default::default(),
+            state_source: crate::config::StateSourceKind::Git,
+            state_file: path("state.json"),
+            accept_tasks: false,
+            accept_raw: false,
+            task_concurrency: 1,
         };
-        Setup { dir, config, ca, calls }
+        Setup {
+            dir,
+            config,
+            ca,
+            calls,
+        }
     }
 
     fn result(host_id: &str, key: &str) -> RegentTaskReport {
@@ -399,11 +529,17 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-            ).unwrap();
-        reporter.record(&result("someone-else", "k2"), &StateSource::default(), None).unwrap();
+            )
+            .unwrap();
+        reporter
+            .record(&result("someone-else", "k2"), &StateSource::default(), None)
+            .unwrap();
         reporter.flush().await.unwrap();
 
-        assert_eq!(setup.calls.lock().unwrap().reported, vec!["web-01".to_string()]);
+        assert_eq!(
+            setup.calls.lock().unwrap().reported,
+            vec!["web-01".to_string()]
+        );
         assert_eq!(
             setup.calls.lock().unwrap().reporters[0],
             (
@@ -412,7 +548,10 @@ mod tests {
             )
         );
         assert!(reporter.spool.entries().unwrap().is_empty());
-        assert_eq!(setup.dir.join("spool/rejected").read_dir().unwrap().count(), 1);
+        assert_eq!(
+            setup.dir.join("spool/rejected").read_dir().unwrap().count(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
 
@@ -423,21 +562,31 @@ mod tests {
 
         // no certificate yet: enrollment with the token, then the report
         let reporter = Reporter::new(&setup.config, "web-01").unwrap();
-        reporter.record(&result("web-01", "k1"), &StateSource::default(), None).unwrap();
+        reporter
+            .record(&result("web-01", "k1"), &StateSource::default(), None)
+            .unwrap();
         reporter.flush().await.unwrap();
         {
             let calls = setup.calls.lock().unwrap();
-            assert_eq!((calls.enrolled, calls.renewed, calls.reported.len()), (1, 0, 1));
+            assert_eq!(
+                (calls.enrolled, calls.renewed, calls.reported.len()),
+                (1, 0, 1)
+            );
         }
 
         // certificate inside the renewal window: renewed over mTLS
         // (the test CA issues certificates valid until 4096: use the widest window)
         setup.config.renew_before_sec = u64::MAX;
         let reporter = Reporter::new(&setup.config, "web-01").unwrap();
-        reporter.record(&result("web-01", "k2"), &StateSource::default(), None).unwrap();
+        reporter
+            .record(&result("web-01", "k2"), &StateSource::default(), None)
+            .unwrap();
         reporter.flush().await.unwrap();
         let calls = setup.calls.lock().unwrap();
-        assert_eq!((calls.enrolled, calls.renewed, calls.reported.len()), (1, 1, 2));
+        assert_eq!(
+            (calls.enrolled, calls.renewed, calls.reported.len()),
+            (1, 1, 2)
+        );
         drop(calls);
         let _ = std::fs::remove_dir_all(&setup.dir);
     }
@@ -445,8 +594,8 @@ mod tests {
     #[tokio::test]
     async fn a_pass_streams_its_live_view_and_reports_its_log() {
         use regent_sdk::DesiredState;
-        use regent_sdk::hosts::transports::{Connection, TargetUser};
         use regent_sdk::hosts::managed_host::ManagedHostBuilder;
+        use regent_sdk::hosts::transports::{Connection, TargetUser};
         use regent_sdk::task::RegentTask;
 
         let setup = setup("live", TlsMode::ExternalCa).await;
@@ -463,7 +612,7 @@ mod tests {
         );
         builder.set_host_lock(None);
         let state = DesiredState::from_raw_yaml(
-            "Attributes:\n  - Name: echo\n    Become: !None\n    Detail: !Command\n      Cmd: \"echo hello\"\n",
+            "Attributes:\n  - Name: echo\n    Always: true\n    RunOnAssess: true\n    Action: !Command\n      Cmd: \"echo hello\"\n",
         )
         .unwrap();
         let mut task = RegentTask::from(builder, state, Mode::Assess);
@@ -473,7 +622,9 @@ mod tests {
         task.disable_live();
         let log = live.finish().await;
         assert!(!log.updates().is_empty());
-        reporter.record(&result, &StateSource::default(), Some(&log)).unwrap();
+        reporter
+            .record(&result, &StateSource::default(), Some(&log))
+            .unwrap();
         reporter.flush().await.unwrap();
 
         let calls = setup.calls.lock().unwrap();
@@ -484,6 +635,87 @@ mod tests {
         );
         assert!(calls.live.iter().all(|(host, _)| host == "web-01"));
         assert_eq!(calls.run_logs, vec![log.updates().len()]);
+        drop(calls);
+        let _ = std::fs::remove_dir_all(&setup.dir);
+    }
+
+    #[tokio::test]
+    async fn the_state_and_the_tasks_come_from_regency() {
+        let setup = setup("agent", TlsMode::ExternalCa).await;
+        let (cert, key) = setup.ca.leaf("web-01");
+        std::fs::create_dir_all(setup.dir.join("tls")).unwrap();
+        std::fs::write(&setup.config.cert_path, cert).unwrap();
+        std::fs::write(&setup.config.key_path, key).unwrap();
+        let mut regency = setup.config.clone();
+        regency.state_source = crate::config::StateSourceKind::Regency;
+        regency.accept_tasks = true;
+        let toml = format!(
+            "Reporting = \"Regency\"\n[Git]\nbranch = \"main\"\nlocal_path = \"{dir}/repo\"\ndesired_state_path = \"x.yaml\"\n[SystemIntegration]\nlog_level = \"Info\"\nlog_format = \"Raw\"\n[Behavior]\nmode = \"Assess\"\ninterval_sec = 30\n[HostLock]\nenabled = false\n",
+            dir = setup.dir.display()
+        );
+        let mut config: crate::config::RegOpsConfig = toml::from_str(&toml).unwrap();
+        config.regency = Some(regency.clone());
+        let reporter = Reporter::new(&regency, "web-01").unwrap();
+
+        // the state: received, kept on disk, one pass per assignment
+        let store = crate::agent::Store::open(&regency.state_file);
+        let watch = tokio::spawn(crate::agent::watch_state(
+            regency.clone(),
+            "web-01".into(),
+            store.clone(),
+            reporter.clone(),
+        ));
+        for _ in 0..100 {
+            if store.get().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        watch.abort();
+        let state = store.get().expect("state received");
+        assert_eq!(state.effective_revision, "e1");
+        assert_eq!(
+            crate::agent::Store::open(&regency.state_file).get(),
+            Some(state)
+        );
+        crate::agent::regency_pass(&config, "web-01", &store, &reporter)
+            .await
+            .unwrap();
+        reporter.flush().await.unwrap();
+
+        // a task sent twice runs once, its report goes first, then Done
+        let channel = tokio::spawn(crate::agent::serve_channel(
+            config.clone(),
+            regency.clone(),
+            "web-01".into(),
+            reporter.clone(),
+        ));
+        for _ in 0..200 {
+            if setup
+                .calls
+                .lock()
+                .unwrap()
+                .answers
+                .iter()
+                .any(|a| a.starts_with("done:"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        channel.abort();
+        let calls = setup.calls.lock().unwrap();
+        let key = "run:c1:web-01:git/web";
+        assert_eq!(
+            calls.answers,
+            [
+                format!("accepted:{key}"),
+                format!("accepted:{key}"),
+                format!("done:{key}")
+            ]
+        );
+        assert_eq!(calls.assignments, ["git/web", "git/web"]);
+        assert_eq!(calls.reported.len(), 2);
         drop(calls);
         let _ = std::fs::remove_dir_all(&setup.dir);
     }

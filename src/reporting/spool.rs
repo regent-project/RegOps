@@ -22,14 +22,26 @@ impl Spool {
     }
 
     /// Store one report; beyond `max_entries`, drop the oldest ones.
-    pub fn push(&self, finished_at_micros: i64, idempotency_key: &str, bytes: &[u8]) -> Result<(), String> {
+    pub fn push(
+        &self,
+        finished_at_micros: i64,
+        idempotency_key: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
         let key: String = idempotency_key
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let name = format!("{:020}-{}.pb", finished_at_micros.max(0), key);
         let tmp = self.dir.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, bytes).map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+        std::fs::write(&tmp, bytes)
+            .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
         std::fs::rename(&tmp, self.dir.join(&name))
             .map_err(|e| format!("Failed to move {} into the spool: {}", tmp.display(), e))?;
 
@@ -80,7 +92,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("regops-spool-test-{}-{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("regops-spool-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.to_string_lossy().to_string()
     }
@@ -100,7 +113,14 @@ mod tests {
 
         spool.reject(&entries[0]);
         assert_eq!(spool.entries().unwrap().len(), 1);
-        assert!(Path::new(&dir).join("rejected").read_dir().unwrap().next().is_some());
+        assert!(
+            Path::new(&dir)
+                .join("rejected")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_some()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

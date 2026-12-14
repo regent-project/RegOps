@@ -31,12 +31,15 @@ auto_update = false
 # exclusive_timeout_sec = 300
 
 # Ansible desired states (desired_state_path holding `!Ansible` with a role
-# Stack): needs ansible-core. Defaults shown.
+# Stack or a Playbook): needs ansible-core. Defaults shown.
 # [Ansible]
 # program_dir = "/usr/bin"
 # cache_dir = "/var/lib/regops/ansible-cache"
 # cache_revisions = 4
 # cancel_grace_sec = 30
+# # Ansible Vault password: a file (default provider) or an environment variable
+# vault_password = { SecRef = "/etc/regops/vault-password" }
+# # vault_password = { SecRef = "VAULT_PASSWORD", Provider = "env" }
 
 # [AutoUpdate]
 # github_api_url = "https://api.github.com/repos/regent-project/regops/releases/latest"
@@ -71,3 +74,14 @@ auto_update = false
 # run_log_max_bytes = 1048576
 # # Labels of this host: regency puts it in the inventories they select
 # labels = { env = "prod", role = "web" }
+# Variables of the desired state's templates ({{ datacenter }}), as on a
+# regency host definition.
+# host_vars = { datacenter = "par1" }
+# # Where the desired state comes from: "Git" ([Git] above) or "Regency" (the
+# # assignments selecting this host; the last one received is kept in
+# # state_file and applied while regency is unreachable)
+# state_source = "Git"
+# state_file = "/var/lib/regops/state.json"
+# # Run the tasks regency sends (ad hoc runs, schedules, REPL commands)
+# accept_tasks = false
+# task_concurrency = 4

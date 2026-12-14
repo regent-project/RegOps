@@ -1,11 +1,13 @@
-use crate::common::{GitAuthentication, LogFormat, LogLevel, PackageFormat, Reporting, RunningMode, TlsMode};
+use crate::common::{
+    GitAuthentication, LogFormat, LogLevel, PackageFormat, Reporting, RunningMode, TlsMode,
+};
 use regent_sdk::HostLockSettings;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
 use std::time::Duration;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RegOpsConfig {
     /// Where reports go: nowhere (standalone, default) or to regency. A top-level
@@ -28,7 +30,7 @@ pub struct RegOpsConfig {
 /// `[Ansible]`: where regent-sdk's Ansible engine runs from and keeps its
 /// cache. No Galaxy rules: pinning and signatures are left to the
 /// repository's `requirements.yml`.
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnsibleConfig {
     /// Folder of `ansible-playbook` / `ansible-galaxy` (default: `PATH`).
@@ -44,6 +46,13 @@ pub struct AnsibleConfig {
     /// How long a stopped pass may take to finish its current task.
     #[serde(default = "default_cancel_grace")]
     pub cancel_grace_sec: u64,
+    /// Ansible Vault password of the repository's encrypted files and
+    /// strings, as a reference: `{ SecRef = "/etc/regops/vault-password" }`
+    /// (a file, the default provider) or `{ SecRef = "VAULT_PASS", Provider =
+    /// "env" }`. Handed to `ansible-playbook` through its environment, never
+    /// written to disk, logged or reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_password: Option<regent_sdk::secrets::SecretReference>,
 }
 
 fn default_ansible_cache() -> String {
@@ -65,6 +74,7 @@ impl Default for AnsibleConfig {
             cache_dir: default_ansible_cache(),
             cache_revisions: default_cache_revisions(),
             cancel_grace_sec: default_cancel_grace(),
+            vault_password: None,
         }
     }
 }
@@ -81,9 +91,25 @@ impl AnsibleConfig {
                 cache_dir: std::path::PathBuf::from(&self.cache_dir),
                 cache_revisions: self.cache_revisions,
                 cancel_grace: Duration::from_secs(self.cancel_grace_sec),
+                vault_password: self.vault_password.clone(),
                 ..Default::default()
             },
         }
+    }
+}
+
+impl AnsibleConfig {
+    /// The secret providers a pass needs: a file (default, `files`) or an
+    /// environment variable (`env`) for the vault password; `None` without
+    /// one.
+    pub fn secret_providers(&self) -> Option<regent_sdk::secrets::SecretProvidersPool> {
+        self.vault_password.as_ref()?;
+        let files = regent_sdk::SecretProvider::files("files");
+        regent_sdk::SecretProvidersPoolBuilder::new()
+            .add_provider(&regent_sdk::SecretProvider::env_var("env"))
+            .with_default_provider(&files)
+            .build()
+            .ok()
     }
 }
 
@@ -116,6 +142,12 @@ impl RegOpsConfig {
             .unwrap_or_else(|| hostname.to_string())
     }
 
+    /// The `[Regency]` section when the desired state comes from regency.
+    pub fn regency_state(&self) -> Option<&RegencyConfig> {
+        self.regency_reporting()
+            .filter(|regency| regency.state_source == StateSourceKind::Regency)
+    }
+
     /// The `[Regency]` section when reporting to regency is enabled.
     pub fn regency_reporting(&self) -> Option<&RegencyConfig> {
         match self.reporting {
@@ -143,7 +175,9 @@ impl RegOpsConfig {
         }
         if self.reporting == Reporting::Regency {
             let Some(regency) = &self.regency else {
-                return Err("Reporting is \"Regency\" but no [Regency] section is present".to_string());
+                return Err(
+                    "Reporting is \"Regency\" but no [Regency] section is present".to_string(),
+                );
             };
             regency.validate()?;
         }
@@ -159,7 +193,7 @@ impl RegOpsConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GitConfig {
     pub repo: Option<String>,
     pub branch: String,
@@ -168,12 +202,12 @@ pub struct GitConfig {
     pub auth: Option<AuthMode>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AuthMode {
     pub token: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BehaviorConfig {
     pub mode: RunningMode,
     pub interval_sec: u64,
@@ -181,7 +215,7 @@ pub struct BehaviorConfig {
     pub auto_update: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SystemIntegrationConfig {
     pub log_level: LogLevel,
     pub log_format: LogFormat,
@@ -190,7 +224,7 @@ pub struct SystemIntegrationConfig {
 /// Host lock shared with every other Regent process working on this host (e.g.
 /// remote runners): assessments run in parallel, a remediation runs alone.
 /// Unset fields take regent-sdk's defaults; the path must match the other processes'.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HostLockConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -265,6 +299,50 @@ pub struct RegencyConfig {
     /// the inventories (and assignments) they select.
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
+    /// Variables of this host for the desired state's templates (`{{ name }}`),
+    /// like a regency host definition's: a state taken from regency (or a
+    /// task it sends) is written for every host it selects.
+    #[serde(default)]
+    pub host_vars: std::collections::HashMap<String, String>,
+    /// Where the desired state comes from: "Git" (the `[Git]` repository)
+    /// or "Regency" (the assignments selecting this host, streamed by the
+    /// agent gateway; the last one received is kept in `state_file` and
+    /// applied while regency is unreachable).
+    #[serde(default)]
+    pub state_source: StateSourceKind,
+    /// Last desired state received from regency.
+    #[serde(default = "default_state_file")]
+    pub state_file: String,
+    /// Run the tasks regency sends (ad hoc runs, schedules, Regent / Ansible
+    /// REPL commands) through the agent channel.
+    #[serde(default)]
+    pub accept_tasks: bool,
+    /// Run the raw shell commands of regency's REPL. Not supported yet:
+    /// refused whatever this says.
+    #[serde(default)]
+    pub accept_raw: bool,
+    /// Tasks from regency run at once (they also wait for the host lock).
+    #[serde(default = "default_task_concurrency")]
+    pub task_concurrency: u32,
+}
+
+/// Where an agent's desired state comes from.
+#[derive(Debug, Default, Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
+pub enum StateSourceKind {
+    #[default]
+    Git,
+    Regency,
+}
+
+fn default_state_file() -> String {
+    crate::common::state_dir()
+        .join("state.json")
+        .to_string_lossy()
+        .to_string()
+}
+
+fn default_task_concurrency() -> u32 {
+    4
 }
 
 impl RegencyConfig {
@@ -275,7 +353,11 @@ impl RegencyConfig {
         if self.ca_cert_path.trim().is_empty() {
             return Err("regency.ca_cert_path must not be empty".to_string());
         }
-        if self.host_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+        if self
+            .host_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
             return Err("regency.host_id must not be empty when set".to_string());
         }
         for key in self.labels.keys() {

@@ -100,6 +100,17 @@ Stack:                 # roles run in this order; vars merged shallow, last wins
     Vars: { nginx_port: 8080 }
 ```
 
+Or a playbook of the repository, run against this host only, optionally with
+the repository's inventory (its groups, `group_vars` and `host_vars` then apply
+to this host, named by its host id):
+
+```yaml
+!Ansible
+Playbook: site.yml
+Inventory: inventory/hosts.ini
+Vars: { release: "2.4" }   # extra vars
+```
+
 Each pass runs the play on localhost from the local clone, at the commit just
 pulled: `Assess` in check mode (`--check --diff`; tasks check mode cannot run,
 such as `command` / `shell`, make the pass *partially assessed*), `Apply` as a
@@ -115,6 +126,9 @@ recommended package of the deb and rpm). Optional settings:
 cache_dir = "/var/lib/regops/ansible-cache"   # mirror of the clone, prepared commits
 cache_revisions = 4
 cancel_grace_sec = 30
+# Ansible Vault password (never written to disk or logged): a file, or
+# { SecRef = "VAULT_PASSWORD", Provider = "env" } for an environment variable
+vault_password = { SecRef = "/etc/regops/vault-password" }
 ```
 
 ### Reporting to regency
@@ -153,6 +167,22 @@ assignments, and where its desired state comes from (repository URL without
 credentials, branch, file, commit) with the state itself. regency shows whether the
 host runs the latest commit of its repository (when that repository is one of
 regency's Git sources) and whether its state matches the one its assignment gives.
+
+Desired state from regency (`state_source = "Regency"` in `[Regency]`, instead of
+`"Git"`): the host takes the assignments whose label selectors match it, streamed
+by the agent gateway as soon as they change; `[Git]` is not needed then. The last
+state received is kept in `state_file` (`/var/lib/regops/state.json`) and applied
+while regency is unreachable. Each assignment is a pass of its own, reported with
+its assignment, so regency colours each of them. While regency pauses the host,
+`Apply` passes only assess. An assignment this RegOps cannot read (written for a
+newer regent-sdk) keeps its previous state and is reported as not understood.
+Templates in those states (`{{ name }}`) take the host's variables from
+`host_vars = { name = "value" }` in `[Regency]`, as a regency host definition does.
+
+Tasks from regency (`accept_tasks = true`, off by default): ad hoc runs,
+schedules and Regent / Ansible REPL commands that regency sends to the host over
+the same mTLS connection, `task_concurrency` at a time. A task sent twice runs
+once. Raw shell commands of regency's REPL are refused for now.
 
 Client certificate (`tls_mode`):
 

@@ -38,8 +38,16 @@ pub async fn client_identity(config: &RegencyConfig, host_id: &str) -> Result<Id
 
 /// gRPC channel to the agent gateway, with the given client identity (none: only for
 /// enrollment).
-pub async fn channel(config: &RegencyConfig, identity: Option<Identity>) -> Result<Channel, String> {
-    channel_with_timeout(config, identity, Some(Duration::from_secs(config.request_timeout_sec))).await
+pub async fn channel(
+    config: &RegencyConfig,
+    identity: Option<Identity>,
+) -> Result<Channel, String> {
+    channel_with_timeout(
+        config,
+        identity,
+        Some(Duration::from_secs(config.request_timeout_sec)),
+    )
+    .await
 }
 
 /// Same as [`channel`], with another per-call timeout (`None`: none, for a call
@@ -92,7 +100,10 @@ async fn built_in_ca(config: &RegencyConfig, host_id: &str) -> Result<Identity, 
         Some(not_after) if not_after.saturating_sub(now) > renew_before => read_identity(config),
         Some(not_after) if not_after > now => {
             if let Err(details) = renew(config, host_id).await {
-                warn!(details, "Certificate renewal failed; keeping the current one until it expires");
+                warn!(
+                    details,
+                    "Certificate renewal failed; keeping the current one until it expires"
+                );
             }
             read_identity(config)
         }
@@ -154,8 +165,12 @@ fn current_not_after(config: &RegencyConfig) -> Option<i64> {
 }
 
 fn read_identity(config: &RegencyConfig) -> Result<Identity, String> {
-    let cert = std::fs::read(&config.cert_path)
-        .map_err(|e| format!("Failed to read client certificate {}: {}", config.cert_path, e))?;
+    let cert = std::fs::read(&config.cert_path).map_err(|e| {
+        format!(
+            "Failed to read client certificate {}: {}",
+            config.cert_path, e
+        )
+    })?;
     let key = std::fs::read(&config.key_path)
         .map_err(|e| format!("Failed to read client key {}: {}", config.key_path, e))?;
     Ok(Identity::from_pem(cert, key))
@@ -181,7 +196,9 @@ fn self_signed(host_id: &str) -> Result<(String, String), String> {
 
 fn certificate_params(host_id: &str) -> Result<rcgen::CertificateParams, String> {
     let mut params = rcgen::CertificateParams::new(vec![host_id.to_string()]).map_err(|e| {
-        format!("Host id '{host_id}' cannot be a certificate name (it must be a valid DNS name): {e}")
+        format!(
+            "Host id '{host_id}' cannot be a certificate name (it must be a valid DNS name): {e}"
+        )
     })?;
     let mut name = rcgen::DistinguishedName::new();
     name.push(rcgen::DnType::CommonName, host_id);
@@ -211,8 +228,10 @@ fn write_identity(config: &RegencyConfig, cert_pem: &str, key_pem: &str) -> Resu
     key_file
         .write_all(key_pem.as_bytes())
         .map_err(|e| format!("Failed to write {}: {}", key_tmp, e))?;
-    std::fs::write(&cert_tmp, cert_pem).map_err(|e| format!("Failed to write {}: {}", cert_tmp, e))?;
-    std::fs::rename(&key_tmp, &config.key_path).map_err(|e| format!("Failed to install the key: {}", e))?;
+    std::fs::write(&cert_tmp, cert_pem)
+        .map_err(|e| format!("Failed to write {}: {}", cert_tmp, e))?;
+    std::fs::rename(&key_tmp, &config.key_path)
+        .map_err(|e| format!("Failed to install the key: {}", e))?;
     std::fs::rename(&cert_tmp, &config.cert_path)
         .map_err(|e| format!("Failed to install the certificate: {}", e))?;
     Ok(())
