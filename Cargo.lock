@@ -4096,9 +4096,9 @@ dependencies = [
 
 [[package]]
 name = "regent-sdk"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b488b4922885e0c01f4305e7a0a35a5b8af15fa35e626768df9e7a88d996b90c"
+checksum = "095d113c0e05ead975f81ac9e477605d63133d15d35492a154000d7a53d9ef2e"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4156,7 +4156,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "regops"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "chrono",
  "clap",
