@@ -340,15 +340,18 @@ mod tests {
                         ("done", message.done().key().to_string())
                     } else if message.has_raw_output() {
                         let output = message.raw_output();
-                        calls.lock().unwrap().raw_output.extend_from_slice(output.data());
+                        calls
+                            .lock()
+                            .unwrap()
+                            .raw_output
+                            .extend_from_slice(output.data());
                         ("raw_output", output.key().to_string())
                     } else if message.has_raw_done() {
                         raw_dones += 1;
                         let end = message.raw_done();
-                        let result = regent_sdk::hosts::raw::RawResult::from_proto(
-                            &end.result().to_owned(),
-                        )
-                        .unwrap();
+                        let result =
+                            regent_sdk::hosts::raw::RawResult::from_proto(&end.result().to_owned())
+                                .unwrap();
                         calls.lock().unwrap().raw_ends.push(result);
                         ("raw_done", end.key().to_string())
                     } else if message.has_refused() {
@@ -643,7 +646,7 @@ mod tests {
         );
         builder.set_host_lock(None);
         let state = DesiredState::from_raw_yaml(
-            "Attributes:\n  - Name: echo\n    Always: true\n    RunOnAssess: true\n    Action: !Command\n      Cmd: \"echo hello\"\n",
+            "Attributes:\n  - Name: echo\n    Become: !None\n    Detail: !CommandCheck\n      Cmd: \"echo hello\"\n",
         )
         .unwrap();
         let mut task = RegentTask::from(builder, state, Mode::Assess);

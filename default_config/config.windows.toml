@@ -9,6 +9,8 @@ Reporting = "None"
 branch = "main"
 local_path = 'C:\ProgramData\regops\repo'
 desired_state_path = "desired_state.yaml"
+# Runbooks of the repository (`*.yaml`), named by attributes (`Remediate: !Runbook`)
+# runbooks_path = "runbooks"
 
 [SystemIntegration]
 log_level = "Info"

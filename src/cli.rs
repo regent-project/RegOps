@@ -163,6 +163,7 @@ pub fn config_init(
             branch: branch.to_string(),
             local_path: local_path.to_string(),
             desired_state_path: desired_state_path.to_string(),
+            runbooks_path: "runbooks".to_string(),
             auth,
         },
         behavior: BehaviorConfig {

@@ -1,4 +1,3 @@
-use regent_sdk::RegentError;
 use regent_sdk::engine::EngineState;
 use regent_sdk::hosts::live::RunLog;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
@@ -6,12 +5,14 @@ use regent_sdk::hosts::transports::{Connection, TargetUser};
 use regent_sdk::state::compliance::HostStatus;
 use regent_sdk::task::CancellationToken;
 use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
+use regent_sdk::{RegentError, Runbook};
 use tracing::{error, info, span, warn};
 
 use crate::common::{GitAuthentication, RunningMode, init_tracing};
 use crate::config::{RegOpsConfig, load_config};
 use crate::git::{clone_fresh, git_pull, head_commit, local_repo_matches_expected};
 use crate::reporting::{Reporter, StateSource};
+use crate::runbooks::{self, Counts};
 use crate::state::RepoState;
 
 pub async fn run_once(config_path: &str) -> Result<(), String> {
@@ -89,6 +90,7 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
     };
     let revision = head_commit(&config.git.local_path);
     let desired_state = repo_state.engine_state(&config.git.local_path, revision.as_deref())?;
+    let runbooks = repo_runbooks(&config)?;
 
     let host_id = config.host_id(&hostname);
     let reporter = match config.regency_reporting() {
@@ -97,7 +99,14 @@ pub async fn run_once(config_path: &str) -> Result<(), String> {
     };
 
     let source = state_source(&config, &repo_state, revision);
-    let (result, run_log) = run_task(&config, &host_id, desired_state, reporter.as_deref()).await;
+    let (result, run_log) = run_task(
+        &config,
+        &host_id,
+        desired_state,
+        runbooks,
+        reporter.as_deref(),
+    )
+    .await;
     log_outcome(&result);
     if let Some(reporter) = &reporter {
         reporter.record(&result, &source, run_log.as_ref())?;
@@ -168,9 +177,10 @@ pub async fn perform_compliance_pass(
     };
     let revision = head_commit(&config.git.local_path);
     let desired_state = repo_state.engine_state(&config.git.local_path, revision.as_deref())?;
+    let runbooks = repo_runbooks(config)?;
 
     let source = state_source(config, &repo_state, revision);
-    let (result, run_log) = run_task(config, host_id, desired_state, reporter).await;
+    let (result, run_log) = run_task(config, host_id, desired_state, runbooks, reporter).await;
     log_outcome(&result);
     if let Some(reporter) = reporter {
         reporter.record(&result, &source, run_log.as_ref())?;
@@ -194,6 +204,11 @@ pub struct TaskRun {
     pub key: Option<String>,
     pub cancel: Option<CancellationToken>,
     pub live: bool,
+    /// The runbooks its attributes may name.
+    pub runbooks: Vec<Runbook>,
+    /// Under which name its remediation counts are kept (`git`, an
+    /// assignment), if they are.
+    pub counts: Option<String>,
 }
 
 impl TaskRun {
@@ -203,25 +218,38 @@ impl TaskRun {
             key: None,
             cancel: None,
             live: true,
+            runbooks: Vec::new(),
+            counts: None,
         }
     }
+}
+
+/// The runbooks of the repository's `runbooks_path` folder.
+fn repo_runbooks(config: &RegOpsConfig) -> Result<Vec<Runbook>, String> {
+    let dir = std::path::Path::new(&config.git.local_path).join(&config.git.runbooks_path);
+    runbooks::load(&dir).map_err(|details| {
+        error!(details, "Invalid runbook");
+        format!("Invalid runbook: {details}")
+    })
 }
 
 async fn run_task(
     config: &RegOpsConfig,
     host_id: &str,
     desired_state: EngineState,
+    runbooks: Vec<Runbook>,
     reporter: Option<&Reporter>,
 ) -> (RegentTaskReport, Option<RunLog>) {
-    run_task_with(
-        config,
-        host_id,
-        desired_state,
-        reporter,
-        TaskRun::pass(config),
-    )
-    .await
+    let run = TaskRun {
+        runbooks,
+        counts: Some(GIT_COUNTS.to_string()),
+        ..TaskRun::pass(config)
+    };
+    run_task_with(config, host_id, desired_state, reporter, run).await
 }
+
+/// Name of the repository's state in the remediation counts.
+const GIT_COUNTS: &str = "git";
 
 /// Run the desired state on localhost as a `RegentTask`. Always returns a
 /// result: failures (host busy, connection, …) are inside it. With a reporter,
@@ -244,15 +272,26 @@ pub async fn run_task_with(
     if let Some(regency) = config.regency.as_ref().filter(|r| !r.host_vars.is_empty()) {
         managed_host_builder.set_host_vars(Some(regency.host_vars.clone()));
     }
-    let mut task = RegentTask::from(managed_host_builder, desired_state, run.mode);
+    let mut task =
+        RegentTask::from(managed_host_builder, desired_state, run.mode).with_runbooks(run.runbooks);
+    task.refuse_runner_runbooks();
     if let Some(key) = run.key {
         task = task.with_idempotency_key(key);
+    }
+    let counts = run
+        .counts
+        .filter(|_| run.mode == Mode::Apply)
+        .map(|name| (Counts::in_state_dir(), name));
+    if let Some((store, name)) = &counts {
+        task = task.with_remediation_history(store.get(name));
     }
     task.set_engine_settings(config.ansible.engine_settings());
     let secrets = config.ansible.secret_providers();
     let cancel = run.cancel.unwrap_or_default();
     let Some(reporter) = reporter else {
-        return (task.run_with_cancellation(secrets, cancel).await, None);
+        let result = task.run_with_cancellation(secrets, cancel).await;
+        keep_counts(&result, counts.as_ref());
+        return (result, None);
     };
     let live = run.live.then(|| {
         let (sink, live) = reporter.start_live();
@@ -260,12 +299,25 @@ pub async fn run_task_with(
         live
     });
     let result = task.run_with_cancellation(secrets, cancel).await;
+    keep_counts(&result, counts.as_ref());
     task.disable_live(); // drops the sink: the collector ends
     let run_log = match live {
         Some(live) => Some(live.finish().await),
         None => None,
     };
     (result, run_log)
+}
+
+/// Keep the counts an Apply returned for the next one.
+fn keep_counts(result: &RegentTaskReport, counts: Option<&(Counts, String)>) {
+    let (Some((store, name)), Ok(status)) = (counts, result.outcome()) else {
+        return;
+    };
+    if let Some(history) = status.remediation_history()
+        && let Err(details) = store.keep(name, history)
+    {
+        error!(details, "Failed to keep the remediation counts");
+    }
 }
 
 pub fn log_outcome(result: &RegentTaskReport) {
@@ -341,5 +393,68 @@ mod source_tests {
             redact_url("https://git.example/a@b/infra.git"),
             "https://git.example/a@b/infra.git"
         );
+    }
+}
+
+#[cfg(test)]
+mod runbook_tests {
+    use super::*;
+    use regent_sdk::DesiredState;
+
+    fn config(dir: &std::path::Path) -> RegOpsConfig {
+        toml::from_str(&format!(
+            "[Git]\nbranch = \"main\"\nlocal_path = \"{dir}\"\ndesired_state_path = \"x.yaml\"\n[SystemIntegration]\nlog_level = \"Info\"\nlog_format = \"Raw\"\n[Behavior]\nmode = \"Apply\"\ninterval_sec = 30\n[HostLock]\nenabled = false\n",
+            dir = dir.display()
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn repository_runbooks_remediate_and_runner_ones_are_refused() {
+        let dir = std::env::temp_dir().join(format!("regops-runbook-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("runbooks")).unwrap();
+        let marker = dir.join("fixed");
+        std::fs::write(
+            dir.join("runbooks/fix.yaml"),
+            format!(
+                "Name: fix\nFrom: Host\nActions:\n  - Detail: !Command {{ Cmd: 'touch {}' }}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("runbooks/drain.yaml"),
+            "Name: drain\nFrom: Runner\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
+        )
+        .unwrap();
+        let config = config(&dir);
+        let runbooks = repo_runbooks(&config).unwrap();
+        assert_eq!(runbooks.len(), 2);
+        let state = DesiredState::from_raw_yaml(&format!(
+            "Attributes:\n  - Name: fixed\n    Become: !None\n    Detail: !CommandCheck {{ Cmd: 'test -e {marker}' }}\n    Remediate: !Runbook {{ Name: fix }}\n  - Name: drained\n    Become: !None\n    Detail: !CommandCheck {{ Cmd: 'false' }}\n    Remediate: !Runbook {{ Name: drain }}\n",
+            marker = marker.display()
+        ))
+        .unwrap();
+        let run = TaskRun {
+            runbooks,
+            ..TaskRun::pass(&config)
+        };
+        let (result, _log) =
+            run_task_with(&config, "local", EngineState::Embedded(state), None, run).await;
+        let status = result.outcome().as_ref().unwrap();
+        assert!(marker.exists());
+        let reports = status.attributes();
+        let fixed = reports.iter().find(|a| a.name == "fixed").unwrap();
+        assert!(fixed.runbook.as_ref().unwrap().succeeded());
+        let drained = reports.iter().find(|a| a.name == "drained").unwrap();
+        assert!(
+            drained
+                .refused
+                .as_deref()
+                .unwrap()
+                .contains("needs a runner")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

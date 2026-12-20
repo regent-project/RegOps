@@ -11,6 +11,7 @@ mod config;
 mod git;
 mod reporting;
 mod run;
+mod runbooks;
 mod state;
 #[cfg(windows)]
 mod winservice;

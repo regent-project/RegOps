@@ -1,17 +1,25 @@
-# Release v0.21.0
+# Release v0.22.0
 
 ## What's Changed
 
-### Raw shell commands of regency's REPL
+### Checks, runbooks and remediation limits (regent-sdk 0.33.0)
 
-With `accept_raw = true` in `[Regency]` (off by default; needs
-`accept_tasks = true` too, a warning is logged otherwise), RegOps runs the
-raw shell commands of regency's REPL that come on its agent channel: each
-line as typed, in a terminal (PTY), as the user RegOps runs as, without the
-host lock. Its output goes back to regency as it comes, then how it ended
-(exit status, time limit, interrupt). Nothing is spooled: a raw command
-sent twice runs once, and one that cannot be answered is never run later.
-Before, every raw command was refused whatever `accept_raw` said.
+Updated to regent-sdk v0.33.0 (from v0.32.0): desired states hold attributes
+only; an Apply re-checks what it remediates; new checks (`HttpCheck`,
+`TcpCheck`, `CommandCheck`, `ProbeCheck`), `Liveness`, `RestartOn` /
+`ReloadOn`, and on Windows `IisAppPool`, `IisSite`, `WindowsFeature`.
+**Breaking** (as regent-sdk's clean break): desired states with actions
+(`Action:`, `OnChange`, `Always`, …) or `Exec` are refused; use a check plus
+a runbook, or `RestartOn` / `ReloadOn`.
 
-Updated to regent-sdk v0.32.0 (from v0.31.2): the agent channel's
-`RawDone` message.
+- **Runbooks from the repository:** YAML files of the `runbooks/` folder
+  (`runbooks_path` in `[Git]`, a missing folder means none), named by
+  attributes (`Remediate: !Runbook`, `OnFailure: !Runbook`). A runbook
+  that cannot be read fails the pass.
+- **`From: Runner` runbooks are refused** (regops has no runner): the
+  attribute is left non-compliant with the reason in its report.
+- **Remediation counts** of `RemediationLimit` kept between Applies in
+  `remediations.json` of regops' state directory (`/var/lib/regops`,
+  `%ProgramData%\regops`), per desired state (the repository's, or each
+  assignment received from regency).
+- States and tasks received from regency carry no runbooks yet.

@@ -131,6 +131,45 @@ cancel_grace_sec = 30
 vault_password = { SecRef = "/etc/regops/vault-password" }
 ```
 
+### Checks and runbooks
+
+A desired state holds attributes only (regent-sdk 0.33.0). An Apply
+re-checks each attribute it remediates. A check (`HttpCheck`, `TcpCheck`,
+`CommandCheck`, `ProbeCheck`) or any attribute can name a **runbook** as its
+remediation; the runbooks are YAML files of the repository's `runbooks/`
+folder (`runbooks_path` in `[Git]`), with their script files next to them:
+
+```yaml
+# desired_state.yaml
+Attributes:
+  - Name: myapp answers
+    Become: !None
+    Detail: !ProbeCheck
+      AnyOf:
+        - !Http { Url: 'http://localhost:8080/api/ping?db=sales', Status: [200] }
+        - !Http { Url: 'http://localhost:8080/api/ping?db=stock', Status: [200] }
+    Remediate: !Runbook { Name: restart-myapp }
+    RemediationLimit: 3
+
+# runbooks/restart-myapp.yaml
+Name: restart-myapp
+From: Host
+Actions:
+  - Become: !Sudo
+    Detail: !Service { Name: myapp, Do: Restart }
+```
+
+regops runs `From: Host` runbooks only: an attribute naming a `From: Runner`
+runbook is left non-compliant, with the reason in the report. After
+`RemediationLimit` failed remediations in a row (default 3), later Applies
+stop remediating the attribute until it is compliant again; the counts are
+kept in `/var/lib/regops/remediations.json` (`%ProgramData%\regops\…` on
+Windows). A runbook file that cannot be read fails the pass, like an invalid
+desired state.
+
+States received from regency (`StateSource = "Regency"`) cannot name
+runbooks yet: regency does not send them.
+
 ### Reporting to regency
 
 By default RegOps is standalone: reports are only logged. To report every pass to

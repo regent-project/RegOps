@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 
 use regent_sdk::RegentError;
 use regent_sdk::engine::EngineState;
-use regent_sdk::proto::grpc::reporting::reporting_client::ReportingClient;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::raw::{PtySize, RawOptions, RawResult};
 use regent_sdk::hosts::transports::{Connection, TargetUser};
+use regent_sdk::proto::grpc::reporting::reporting_client::ReportingClient;
 use regent_sdk::proto::{
     AgentMessage, DesiredStateUpdate, GatewayMessage, ReporterInfo, RunRaw,
     WatchDesiredStateRequest,
@@ -312,7 +312,10 @@ pub async fn regency_pass(
     for assignment in &state.assignments {
         let engine_state: EngineState = serde_json::from_value(assignment.engine_state.clone())
             .map_err(|e| format!("Stored state of {} unreadable: {e}", assignment.assignment))?;
-        let mut run = TaskRun::pass(config);
+        let mut run = TaskRun {
+            counts: Some(assignment.assignment.clone()),
+            ..TaskRun::pass(config)
+        };
         if let Some(pause) = pause
             && run.mode == Mode::Apply
         {
@@ -615,6 +618,8 @@ impl Channel {
                 key: Some(key.clone()),
                 cancel: Some(cancel),
                 live,
+                runbooks: Vec::new(),
+                counts: assignment.as_ref().map(|(name, _revision)| name.clone()),
             };
             let state_json = serde_json::to_string(&engine_state).ok();
             let (result, run_log) = run_task_with(
@@ -811,7 +816,13 @@ mod tests {
         raw.set_cols(200);
         let options = raw_options(&raw);
         assert_eq!(options.timeout, Duration::from_millis(1500));
-        assert_eq!(options.pty, PtySize { cols: 200, rows: 50 });
+        assert_eq!(
+            options.pty,
+            PtySize {
+                cols: 200,
+                rows: 50
+            }
+        );
         raw.set_cols(100_000);
         assert_eq!(raw_options(&raw).pty.cols, PtySize::default().cols);
     }

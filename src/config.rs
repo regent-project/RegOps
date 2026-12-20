@@ -199,7 +199,16 @@ pub struct GitConfig {
     pub branch: String,
     pub local_path: String,
     pub desired_state_path: String,
+    /// Folder of the repository holding runbooks (`*.yaml`), named by
+    /// attributes' `Remediate: !Runbook` or `OnFailure: !Runbook`; a missing
+    /// folder means none.
+    #[serde(default = "default_runbooks_path")]
+    pub runbooks_path: String,
     pub auth: Option<AuthMode>,
+}
+
+fn default_runbooks_path() -> String {
+    "runbooks".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
