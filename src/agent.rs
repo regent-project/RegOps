@@ -9,6 +9,10 @@
 //!   long-lived `Channel`, run here as `RegentTask`s, and their reports go
 //!   through the spool like a pass's. Work is remembered by key for a day,
 //!   so a task sent twice runs once.
+//! - **Raw REPL commands** (`accept_raw`) run on localhost in a PTY, without
+//!   the host lock; their output goes back as it comes (`RawOutput`), then
+//!   how they ended (`RawDone`). Nothing is spooled: the runner that sent
+//!   one builds its report.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,8 +21,12 @@ use std::time::{Duration, Instant};
 use regent_sdk::RegentError;
 use regent_sdk::engine::EngineState;
 use regent_sdk::proto::grpc::reporting::reporting_client::ReportingClient;
+use regent_sdk::hosts::managed_host::ManagedHostBuilder;
+use regent_sdk::hosts::raw::{PtySize, RawOptions, RawResult};
+use regent_sdk::hosts::transports::{Connection, TargetUser};
 use regent_sdk::proto::{
-    AgentMessage, DesiredStateUpdate, GatewayMessage, ReporterInfo, WatchDesiredStateRequest,
+    AgentMessage, DesiredStateUpdate, GatewayMessage, ReporterInfo, RunRaw,
+    WatchDesiredStateRequest,
 };
 use regent_sdk::task::{CancellationToken, Mode, RegentTaskReport};
 use serde::{Deserialize, Serialize};
@@ -33,6 +41,10 @@ use crate::run::{TaskRun, log_outcome, run_task_with};
 const KEY_MEMORY: Duration = Duration::from_secs(24 * 3600);
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// Raw output sent in one `RawOutput` at most.
+const RAW_CHUNK: usize = 32 * 1024;
+/// After an interrupt, how long a raw command has to end.
+const RAW_INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
 /// The desired state regency sent last (`state_file`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -326,11 +338,15 @@ pub async fn regency_pass(
 struct Memory {
     running: HashMap<String, CancellationToken>,
     done: HashMap<String, Instant>,
+    /// Raw commands received (never run twice, never announced as done:
+    /// they have no report).
+    raw: HashMap<String, Instant>,
 }
 
 impl Memory {
     fn forget_old(&mut self) {
         self.done.retain(|_, at| at.elapsed() < KEY_MEMORY);
+        self.raw.retain(|_, at| at.elapsed() < KEY_MEMORY);
     }
 }
 
@@ -353,6 +369,11 @@ pub async fn serve_channel(
     host_id: String,
     reporter: Arc<Reporter>,
 ) {
+    if regency.accept_raw && !regency.accept_tasks {
+        warn!(
+            "accept_raw has no effect without accept_tasks: regency sends work only to agents accepting tasks"
+        );
+    }
     let slots = Arc::new(Semaphore::new(regency.task_concurrency.max(1) as usize));
     let channel = Arc::new(Channel {
         config,
@@ -398,6 +419,48 @@ fn refused(key: &str, reason: regent_sdk::proto::refused::Reason, text: &str) ->
     message
 }
 
+fn raw_output(key: &str, seq: u64, data: &[u8]) -> AgentMessage {
+    let mut output = regent_sdk::proto::RawOutput::new();
+    output.set_key(key);
+    output.set_seq(seq);
+    output.set_data(data);
+    let mut message = AgentMessage::new();
+    message.set_raw_output(output);
+    message
+}
+
+fn raw_done(key: &str, result: &RawResult) -> AgentMessage {
+    let mut done = regent_sdk::proto::RawDone::new();
+    done.set_key(key);
+    done.set_result(result.to_proto());
+    let mut message = AgentMessage::new();
+    message.set_raw_done(done);
+    message
+}
+
+/// What a `RunRaw` asks for, as the SDK's options (defaults for what is
+/// missing).
+fn raw_options(raw: &RunRaw) -> RawOptions {
+    let default = RawOptions::default();
+    let size = |value: u32, fallback: u16| {
+        u16::try_from(value)
+            .ok()
+            .filter(|v| *v > 0)
+            .unwrap_or(fallback)
+    };
+    RawOptions {
+        pty: PtySize {
+            cols: size(raw.cols(), default.pty.cols),
+            rows: size(raw.rows(), default.pty.rows),
+        },
+        timeout: match raw.timeout_ms() {
+            0 => default.timeout,
+            ms => Duration::from_millis(ms),
+        },
+        interrupt_grace: RAW_INTERRUPT_GRACE,
+    }
+}
+
 fn done(key: &str) -> AgentMessage {
     let mut done = regent_sdk::proto::Done::new();
     done.set_key(key);
@@ -414,7 +477,7 @@ impl Channel {
         let mut hello = regent_sdk::proto::Hello::new();
         hello.set_reporter(reporter_info());
         hello.set_accepts_tasks(self.regency.accept_tasks);
-        hello.set_accepts_raw(false);
+        hello.set_accepts_raw(self.regency.accept_raw);
         hello.set_concurrency(self.regency.task_concurrency);
         {
             let mut memory = self.memory.lock().expect("memory lock");
@@ -437,6 +500,7 @@ impl Channel {
         *self.out.lock().expect("out lock") = Some(tx);
         info!(
             accept_tasks = self.regency.accept_tasks,
+            accept_raw = self.regency.accept_raw,
             "Agent channel to regency open"
         );
         while let Some(message) = incoming
@@ -469,13 +533,7 @@ impl Channel {
             return;
         }
         if message.has_run_raw() {
-            let key = message.run_raw().key().to_string();
-            self.send(refused(
-                &key,
-                Reason::NotAllowed,
-                "raw REPL commands are not supported by this regops",
-            ))
-            .await;
+            self.run_raw(message.run_raw().to_owned()).await;
             return;
         }
         if !message.has_run_task() {
@@ -590,6 +648,130 @@ impl Channel {
             self.send(done(&key)).await;
         });
     }
+
+    /// A raw REPL command (D34): run as typed, in a PTY, without the host
+    /// lock (like a person on the host), and without a task slot.
+    async fn run_raw(self: Arc<Self>, raw: RunRaw) {
+        use regent_sdk::proto::refused::Reason;
+        let key = raw.key().to_string();
+        {
+            let mut memory = self.memory.lock().expect("memory lock");
+            memory.forget_old();
+            if memory.raw.contains_key(&key) {
+                debug!(job_id = %key, "Raw command received twice, run once");
+                return;
+            }
+        }
+        if !self.regency.accept_raw {
+            self.send(refused(
+                &key,
+                Reason::NotAllowed,
+                "this host does not accept raw commands from regency (accept_raw = false)",
+            ))
+            .await;
+            return;
+        }
+        let cancel = CancellationToken::new();
+        {
+            let mut memory = self.memory.lock().expect("memory lock");
+            memory.raw.insert(key.clone(), Instant::now());
+            memory.running.insert(key.clone(), cancel.clone());
+        }
+        self.send(accepted(&key, false)).await;
+        tokio::spawn(async move {
+            info!(job_id = %key, "Running a raw command from regency");
+            let result = self.execute_raw(&key, &raw, cancel).await;
+            self.memory
+                .lock()
+                .expect("memory lock")
+                .running
+                .remove(&key);
+            info!(
+                job_id = %key,
+                outcome = ?result.outcome,
+                stopped = ?result.stopped,
+                output_bytes = result.output_bytes,
+                "Raw command finished"
+            );
+            self.send(raw_done(&key, &result)).await;
+        });
+    }
+
+    /// Run `raw` on localhost, its output sent as it comes, up to the
+    /// command's output limit (counted beyond it, not sent).
+    async fn execute_raw(
+        self: &Arc<Self>,
+        key: &str,
+        raw: &RunRaw,
+        cancel: CancellationToken,
+    ) -> RawResult {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let limit = match raw.output_max_bytes() {
+            0 => u64::MAX,
+            limit => limit,
+        };
+        let forwarder = {
+            let channel = self.clone();
+            let key = key.to_string();
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                let mut sent = 0u64;
+                while let Some(mut data) = rx.recv().await {
+                    while data.len() < RAW_CHUNK {
+                        match rx.try_recv() {
+                            Ok(more) => data.extend_from_slice(&more),
+                            Err(_) => break,
+                        }
+                    }
+                    let room = usize::try_from(limit.saturating_sub(sent)).unwrap_or(usize::MAX);
+                    data.truncate(room);
+                    if data.is_empty() {
+                        continue;
+                    }
+                    sent += data.len() as u64;
+                    seq += 1;
+                    channel.send(raw_output(&key, seq, &data)).await;
+                }
+            })
+        };
+        let options = raw_options(raw);
+        let line = raw.command().to_string();
+        let started_at = chrono::Utc::now();
+        let builder = ManagedHostBuilder::new(
+            &self.host_id,
+            "localhost",
+            Some(Connection::Localhost(TargetUser::current_user())),
+        );
+        let result = match builder.build(None).await {
+            Ok(mut host) => {
+                let result = host
+                    .run_raw(
+                        &line,
+                        &options,
+                        &mut |bytes| {
+                            let _ = tx.send(bytes.to_vec());
+                        },
+                        cancel,
+                    )
+                    .await;
+                let _ = host.disconnect().await;
+                result
+            }
+            Err(error) => RawResult {
+                host_id: self.host_id.clone(),
+                started_at,
+                finished_at: chrono::Utc::now(),
+                outcome: Err(error),
+                stopped: None,
+                output_bytes: 0,
+                terminal_refused: false,
+            },
+        };
+        drop(tx);
+        // every RawOutput goes before the RawDone
+        let _ = forwarder.await;
+        result
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +799,22 @@ mod tests {
     }
 
     const EMPTY: &str = r#"{"Embedded":{"Attributes":[]}}"#;
+
+    #[test]
+    fn raw_options_follow_the_request_with_defaults_for_what_is_missing() {
+        let mut raw = RunRaw::new();
+        let options = raw_options(&raw);
+        assert_eq!(options.pty, PtySize::default());
+        assert_eq!(options.timeout, RawOptions::default().timeout);
+        raw.set_timeout_ms(1500);
+        raw.set_rows(50);
+        raw.set_cols(200);
+        let options = raw_options(&raw);
+        assert_eq!(options.timeout, Duration::from_millis(1500));
+        assert_eq!(options.pty, PtySize { cols: 200, rows: 50 });
+        raw.set_cols(100_000);
+        assert_eq!(raw_options(&raw).pty.cols, PtySize::default().cols);
+    }
 
     #[test]
     fn an_assignment_this_regops_cannot_read_keeps_its_last_state() {

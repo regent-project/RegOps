@@ -1,30 +1,17 @@
-# Release v0.20.1
+# Release v0.21.0
 
 ## What's Changed
 
-Updated to regent-sdk v0.31.2 (from v0.31.1):
+### Raw shell commands of regency's REPL
 
-- `Apt` `SystemUpToDate`: an assessment lists the packages an Apply would
-  upgrade, in the "Not compliant" log line ("Upgrade 4 package(s): dpkg,
-  login, perl-base, passwd") and in the report sent to regency.
-- `Apt` `SystemUpToDate` now checks for updates with the attribute's
-  `Become`: the assessment failed with "Permission denied" unless regops
-  ran as root.
-- Attributes that read the host without `Become` while their remediation
-  wrote with it are fixed: `LineInFile` on a file only root can read (never
-  compliant, the line appended again at every pass), `Cron` (the crontab
-  of the wrong user read: rewritten at every pass), `AptRepo` / `DnfRepo`
-  with a repository file only root can read, `Ollama`, `Onnx`.
-- `AptRepo` writes `/etc/apt/sources.list.d/<Filename>.list` or
-  `.sources` as documented (it wrote a file named `Filename` in the working
-  directory, never read by apt). Switching a repository's format removes
-  the other file; `Absent` removes both. `CacheUpToDate: true` no longer
-  keeps it non-compliant. A `Filename` with the extension, or `Present`
-  without `Format`, is now refused.
-- When sudo refuses to run a command, attributes report sudo's own message
-  instead of a missing command ("Service management commands (systemctl)
-  are not available").
+With `accept_raw = true` in `[Regency]` (off by default; needs
+`accept_tasks = true` too, a warning is logged otherwise), RegOps runs the
+raw shell commands of regency's REPL that come on its agent channel: each
+line as typed, in a terminal (PTY), as the user RegOps runs as, without the
+host lock. Its output goes back to regency as it comes, then how it ended
+(exit status, time limit, interrupt). Nothing is spooled: a raw command
+sent twice runs once, and one that cannot be answered is never run later.
+Before, every raw command was refused whatever `accept_raw` said.
 
-After upgrading, a host where an `AptRepo` attribute already ran keeps the
-stray file `Filename` in regops' working directory (`/home/regops` for the
-service): remove it.
+Updated to regent-sdk v0.32.0 (from v0.31.2): the agent channel's
+`RawDone` message.

@@ -317,8 +317,9 @@ pub struct RegencyConfig {
     /// REPL commands) through the agent channel.
     #[serde(default)]
     pub accept_tasks: bool,
-    /// Run the raw shell commands of regency's REPL. Not supported yet:
-    /// refused whatever this says.
+    /// Run the raw shell commands of regency's REPL (as the user regops runs
+    /// as, in a PTY, without the host lock). Only reaches this host with
+    /// `accept_tasks` too: regency routes work to agents that accept tasks.
     #[serde(default)]
     pub accept_raw: bool,
     /// Tasks from regency run at once (they also wait for the host lock).

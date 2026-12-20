@@ -73,3 +73,6 @@ auto_update = false
 # # Run the tasks regency sends (ad hoc runs, schedules, REPL commands)
 # accept_tasks = false
 # task_concurrency = 4
+# # Run the raw shell commands of regency's REPL, as the user RegOps runs as
+# # (needs accept_tasks too)
+# accept_raw = false

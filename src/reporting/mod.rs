@@ -241,6 +241,10 @@ mod tests {
         assignments: Vec<String>,
         /// what came on the agent channel: "kind:key"
         answers: Vec<String>,
+        /// output of raw commands, in order
+        raw_output: Vec<u8>,
+        /// how each raw command ended
+        raw_ends: Vec<regent_sdk::hosts::raw::RawResult>,
         /// (host_id, seq) of each live update received
         live: Vec<(String, u64)>,
         /// number of updates in the run log of each report
@@ -313,22 +317,49 @@ mod tests {
                 message.set_run_task(task);
                 tx.send(Ok(message)).await.unwrap();
             }
+            let raw = hello.hello().accepts_raw();
+            // a raw command twice: it runs once
+            for _ in 0..u8::from(raw) * 2 {
+                let mut command = regent_sdk::proto::RunRaw::new();
+                command.set_key("repl:s1:c2:web-01");
+                command.set_command("printf 'hi from %s' raw; exit 3");
+                command.set_timeout_ms(20_000);
+                let mut message = regent_sdk::proto::GatewayMessage::new();
+                message.set_run_raw(command);
+                tx.send(Ok(message)).await.unwrap();
+            }
             let calls = self.calls.clone();
             tokio::spawn(async move {
                 let mut dones = 0;
+                let mut raw_dones = 0;
                 while let Ok(Some(message)) = incoming.message().await {
                     let (kind, key) = if message.has_accepted() {
                         ("accepted", message.accepted().key().to_string())
                     } else if message.has_done() {
                         dones += 1;
                         ("done", message.done().key().to_string())
+                    } else if message.has_raw_output() {
+                        let output = message.raw_output();
+                        calls.lock().unwrap().raw_output.extend_from_slice(output.data());
+                        ("raw_output", output.key().to_string())
+                    } else if message.has_raw_done() {
+                        raw_dones += 1;
+                        let end = message.raw_done();
+                        let result = regent_sdk::hosts::raw::RawResult::from_proto(
+                            &end.result().to_owned(),
+                        )
+                        .unwrap();
+                        calls.lock().unwrap().raw_ends.push(result);
+                        ("raw_done", end.key().to_string())
                     } else if message.has_refused() {
                         ("refused", message.refused().key().to_string())
                     } else {
                         ("other", String::new())
                     };
-                    calls.lock().unwrap().answers.push(format!("{kind}:{key}"));
-                    if dones == 1 && kind == "done" {
+                    if kind != "raw_output" {
+                        calls.lock().unwrap().answers.push(format!("{kind}:{key}"));
+                    }
+                    if dones == 1 && raw_dones == usize::from(raw) {
                         break;
                     }
                 }
@@ -649,6 +680,7 @@ mod tests {
         let mut regency = setup.config.clone();
         regency.state_source = crate::config::StateSourceKind::Regency;
         regency.accept_tasks = true;
+        regency.accept_raw = true;
         let toml = format!(
             "Reporting = \"Regency\"\n[Git]\nbranch = \"main\"\nlocal_path = \"{dir}/repo\"\ndesired_state_path = \"x.yaml\"\n[SystemIntegration]\nlog_level = \"Info\"\nlog_format = \"Raw\"\n[Behavior]\nmode = \"Assess\"\ninterval_sec = 30\n[HostLock]\nenabled = false\n",
             dir = setup.dir.display()
@@ -683,7 +715,8 @@ mod tests {
             .unwrap();
         reporter.flush().await.unwrap();
 
-        // a task sent twice runs once, its report goes first, then Done
+        // a task sent twice runs once, its report goes first, then Done; a
+        // raw command sent twice runs once, its output then its end
         let channel = tokio::spawn(crate::agent::serve_channel(
             config.clone(),
             regency.clone(),
@@ -697,7 +730,9 @@ mod tests {
                 .unwrap()
                 .answers
                 .iter()
-                .any(|a| a.starts_with("done:"))
+                .filter(|a| a.starts_with("done:") || a.starts_with("raw_done:"))
+                .count()
+                == 2
             {
                 break;
             }
@@ -706,8 +741,28 @@ mod tests {
         channel.abort();
         let calls = setup.calls.lock().unwrap();
         let key = "run:c1:web-01:git/web";
+        let raw_key = "repl:s1:c2:web-01";
+        let of = |key: &str| -> Vec<String> {
+            calls
+                .answers
+                .iter()
+                .filter(|a| a.ends_with(&format!(":{key}")))
+                .cloned()
+                .collect()
+        };
         assert_eq!(
-            calls.answers,
+            of(raw_key),
+            [format!("accepted:{raw_key}"), format!("raw_done:{raw_key}")]
+        );
+        assert_eq!(String::from_utf8_lossy(&calls.raw_output), "hi from raw");
+        assert_eq!(calls.raw_ends.len(), 1);
+        assert_eq!(
+            calls.raw_ends[0].outcome.clone().unwrap(),
+            regent_sdk::hosts::raw::RawExit::Status(3)
+        );
+        assert_eq!(calls.raw_ends[0].output_bytes, 11);
+        assert_eq!(
+            of(key),
             [
                 format!("accepted:{key}"),
                 format!("accepted:{key}"),

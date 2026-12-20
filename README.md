@@ -182,7 +182,15 @@ Templates in those states (`{{ name }}`) take the host's variables from
 Tasks from regency (`accept_tasks = true`, off by default): ad hoc runs,
 schedules and Regent / Ansible REPL commands that regency sends to the host over
 the same mTLS connection, `task_concurrency` at a time. A task sent twice runs
-once. Raw shell commands of regency's REPL are refused for now.
+once.
+
+Raw shell commands of regency's REPL (`accept_raw = true`, off by default, needs
+`accept_tasks` too): each line runs on the host as typed, in a terminal (PTY), as
+the user RegOps runs as (`regops` with the packaged unit; `sudo` only as far as
+its sudoers rules allow), without the host lock,
+like a person logged on the host. Its output goes back to regency as it comes,
+then its exit status; nothing is spooled (a command is never run twice, nor
+later). Who may type them is decided in regency (Cedar action `repl.raw`).
 
 Client certificate (`tls_mode`):
 
