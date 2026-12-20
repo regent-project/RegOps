@@ -22,11 +22,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install protoc 36.1 (exact version required by regent-sdk's proto feature)
-        shell: bash
+        shell: pwsh
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/protoc.zip" https://github.com/protocolbuffers/protobuf/releases/download/v36.1/protoc-36.1-win64.zip
-          unzip -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
-          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'protoc'
+          Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v36.1/protoc-36.1-win64.zip' -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          & (Join-Path $dir 'bin\protoc.exe') --version
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $dir 'bin')
 
       - name: Install cargo-wix
         uses: taiki-e/install-action@v2
