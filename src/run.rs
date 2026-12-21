@@ -5,7 +5,7 @@ use regent_sdk::hosts::transports::{Connection, TargetUser};
 use regent_sdk::state::compliance::HostStatus;
 use regent_sdk::task::CancellationToken;
 use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
-use regent_sdk::{RegentError, Runbook};
+use regent_sdk::{RegentError, Runbook, RunbookCall};
 use tracing::{error, info, span, warn};
 
 use crate::common::{GitAuthentication, RunningMode, init_tracing};
@@ -209,6 +209,8 @@ pub struct TaskRun {
     /// Under which name its remediation counts are kept (`git`, an
     /// assignment), if they are.
     pub counts: Option<String>,
+    /// A runbook run on its own instead of the desired state.
+    pub call: Option<RunbookCall>,
 }
 
 impl TaskRun {
@@ -220,6 +222,7 @@ impl TaskRun {
             live: true,
             runbooks: Vec::new(),
             counts: None,
+            call: None,
         }
     }
 }
@@ -272,15 +275,18 @@ pub async fn run_task_with(
     if let Some(regency) = config.regency.as_ref().filter(|r| !r.host_vars.is_empty()) {
         managed_host_builder.set_host_vars(Some(regency.host_vars.clone()));
     }
-    let mut task =
-        RegentTask::from(managed_host_builder, desired_state, run.mode).with_runbooks(run.runbooks);
+    let mut task = match run.call {
+        Some(call) => RegentTask::runbook(managed_host_builder, call, run.runbooks),
+        None => RegentTask::from(managed_host_builder, desired_state, run.mode)
+            .with_runbooks(run.runbooks),
+    };
     task.refuse_runner_runbooks();
     if let Some(key) = run.key {
         task = task.with_idempotency_key(key);
     }
     let counts = run
         .counts
-        .filter(|_| run.mode == Mode::Apply)
+        .filter(|_| task.mode() == Mode::Apply && task.runbook_run().is_none())
         .map(|name| (Counts::in_state_dir(), name));
     if let Some((store, name)) = &counts {
         task = task.with_remediation_history(store.get(name));
@@ -454,6 +460,55 @@ mod runbook_tests {
                 .as_deref()
                 .unwrap()
                 .contains("needs a runner")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_runbook_runs_on_its_own_and_a_runner_one_is_refused() {
+        let dir = std::env::temp_dir().join(format!("regops-runbook-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marked");
+        let runbooks = vec![
+            Runbook::from_yaml(&format!(
+                "Name: mark\nFrom: Host\nInputs:\n  tag:\n    Type: String\n    Required: true\nActions:\n  - Detail: !Command {{ Cmd: 'echo \"$REGENT_INPUT_TAG\" > {}' }}\n",
+                marker.display()
+            ))
+            .unwrap(),
+            Runbook::from_yaml(
+                "Name: drain\nFrom: Runner\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
+            )
+            .unwrap(),
+        ];
+        let config = config(&dir);
+        let call: RunbookCall =
+            serde_json::from_str(r#"{"Name":"mark","Inputs":{"tag":"from-regency"}}"#).unwrap();
+        let run = TaskRun {
+            runbooks: runbooks.clone(),
+            call: Some(call),
+            counts: Some("git/web".to_string()),
+            ..TaskRun::pass(&config)
+        };
+        let empty = EngineState::Embedded(DesiredState::new());
+        let (result, _log) = run_task_with(&config, "local", empty.clone(), None, run).await;
+        let status = result.outcome().as_ref().unwrap();
+        assert!(status.is_remediated(), "{status:?}");
+        assert!(status.runbook().unwrap().succeeded());
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "from-regency"
+        );
+        let run = TaskRun {
+            runbooks,
+            call: Some(RunbookCall::new("drain")),
+            ..TaskRun::pass(&config)
+        };
+        let (result, _log) = run_task_with(&config, "local", empty, None, run).await;
+        assert!(
+            result.error().unwrap().to_string().contains("From: Runner"),
+            "{:?}",
+            result.outcome()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

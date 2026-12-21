@@ -167,8 +167,12 @@ kept in `/var/lib/regops/remediations.json` (`%ProgramData%\regops\…` on
 Windows). A runbook file that cannot be read fails the pass, like an invalid
 desired state.
 
-States received from regency (`StateSource = "Regency"`) cannot name
-runbooks yet: regency does not send them.
+States received from regency (`StateSource = "Regency"`) come with the
+runbooks their attributes name (regency 0.18.0 or later), kept with the last
+state in `state.json`; the repository's `runbooks/` folder is then not read.
+With `accept_tasks`, regency can also run a runbook on its own on this host
+(an ad hoc runbook run, an Apply under the host lock); a `From: Runner`
+runbook is refused there too.
 
 ### Reporting to regency
 

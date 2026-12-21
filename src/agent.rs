@@ -5,9 +5,11 @@
 //!   host (`WatchDesiredState`). The last state received is kept on disk
 //!   and applied while regency is unreachable; each assignment is a pass of
 //!   its own, reported with its assignment and revision.
-//! - **Channel:** regency's tasks (ad hoc runs, schedules, REPL) come on a
-//!   long-lived `Channel`, run here as `RegentTask`s, and their reports go
-//!   through the spool like a pass's. Work is remembered by key for a day,
+//!   The runbooks an assignment's attributes name come with it.
+//! - **Channel:** regency's tasks (ad hoc runs, schedules, REPL, runbook
+//!   runs) come on a long-lived `Channel` with the runbooks they need, run
+//!   here as `RegentTask`s, and their reports go through the spool like a
+//!   pass's. Work is remembered by key for a day,
 //!   so a task sent twice runs once.
 //! - **Raw REPL commands** (`accept_raw`) run on localhost in a PTY, without
 //!   the host lock; their output goes back as it comes (`RawOutput`), then
@@ -18,7 +20,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use regent_sdk::RegentError;
 use regent_sdk::engine::EngineState;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::raw::{PtySize, RawOptions, RawResult};
@@ -29,6 +30,7 @@ use regent_sdk::proto::{
     WatchDesiredStateRequest,
 };
 use regent_sdk::task::{CancellationToken, Mode, RegentTaskReport};
+use regent_sdk::{RegentError, Runbook, RunbookCall};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -61,6 +63,26 @@ pub struct StoredAssignment {
     pub revision: String,
     /// `EngineState`, regent-sdk serde JSON.
     pub engine_state: serde_json::Value,
+    /// The runbooks its attributes name, regent-sdk serde JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runbooks: Vec<serde_json::Value>,
+}
+
+impl StoredAssignment {
+    pub fn runbooks(&self) -> Result<Vec<Runbook>, String> {
+        self.runbooks
+            .iter()
+            .map(|runbook| serde_json::from_value(runbook.clone()).map_err(|e| e.to_string()))
+            .collect()
+    }
+}
+
+/// Runbooks sent by regency (`runbooks_json`: none when empty).
+fn decode_runbooks(json: &str) -> Result<Vec<Runbook>, String> {
+    if json.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(json).map_err(|e| format!("runbooks: {e}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,14 +114,23 @@ impl StoredState {
             let reference = assignment.assignment().to_string();
             let revision = assignment.revision().to_string();
             let json = assignment.engine_state_json().to_string();
+            let runbooks_json = assignment.runbooks_json().to_string();
             let decoded = serde_json::from_str::<EngineState>(&json)
                 .and_then(|_| serde_json::from_str::<serde_json::Value>(&json))
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+                .and_then(|engine_state| {
+                    let runbooks = decode_runbooks(&runbooks_json)?
+                        .iter()
+                        .map(|runbook| serde_json::to_value(runbook).map_err(|e| e.to_string()))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    Ok((engine_state, runbooks))
+                });
             match decoded {
-                Ok(engine_state) => assignments.push(StoredAssignment {
+                Ok((engine_state, runbooks)) => assignments.push(StoredAssignment {
                     assignment: reference,
                     revision,
                     engine_state,
+                    runbooks,
                 }),
                 Err(reason) => {
                     if let Some(kept) = previous
@@ -312,7 +343,14 @@ pub async fn regency_pass(
     for assignment in &state.assignments {
         let engine_state: EngineState = serde_json::from_value(assignment.engine_state.clone())
             .map_err(|e| format!("Stored state of {} unreadable: {e}", assignment.assignment))?;
+        let runbooks = assignment.runbooks().map_err(|e| {
+            format!(
+                "Stored runbooks of {} unreadable: {e}",
+                assignment.assignment
+            )
+        })?;
         let mut run = TaskRun {
+            runbooks,
             counts: Some(assignment.assignment.clone()),
             ..TaskRun::pass(config)
         };
@@ -400,6 +438,37 @@ pub async fn serve_channel(
         }
         tokio::time::sleep(backoff(delay)).await;
         delay = (delay * 2).min(RECONNECT_MAX);
+    }
+}
+
+/// What a task from regency runs: a desired state, or a runbook on its own
+/// (`runbook_json`), with the runbooks either may name.
+struct Work {
+    state: Option<EngineState>,
+    call: Option<RunbookCall>,
+    runbooks: Vec<Runbook>,
+}
+
+impl Work {
+    fn of(task: regent_sdk::proto::RunTaskView<'_>) -> Result<Self, String> {
+        let runbooks = decode_runbooks(&task.runbooks_json().to_string())?;
+        let call_json = task.runbook_json().to_string();
+        if !call_json.is_empty() {
+            let call =
+                serde_json::from_str(&call_json).map_err(|e| format!("runbook call: {e}"))?;
+            return Ok(Self {
+                state: None,
+                call: Some(call),
+                runbooks,
+            });
+        }
+        let state = serde_json::from_str(&task.engine_state_json().to_string())
+            .map_err(|e| format!("desired state: {e}"))?;
+        Ok(Self {
+            state: Some(state),
+            call: None,
+            runbooks,
+        })
     }
 }
 
@@ -582,23 +651,22 @@ impl Channel {
                 return;
             }
         };
-        let engine_state =
-            match serde_json::from_str::<EngineState>(&task.engine_state_json().to_string()) {
-                Ok(state) => state,
-                Err(e) => {
-                    self.send(refused(
-                        &key,
-                        Reason::NotUnderstood,
-                        &format!(
-                            "regops {} (regent-sdk {}) cannot read this desired state: {e}",
-                            env!("CARGO_PKG_VERSION"),
-                            regent_sdk::VERSION
-                        ),
-                    ))
-                    .await;
-                    return;
-                }
-            };
+        let work = match Work::of(task) {
+            Ok(work) => work,
+            Err(e) => {
+                self.send(refused(
+                    &key,
+                    Reason::NotUnderstood,
+                    &format!(
+                        "regops {} (regent-sdk {}) cannot read this task: {e}",
+                        env!("CARGO_PKG_VERSION"),
+                        regent_sdk::VERSION
+                    ),
+                ))
+                .await;
+                return;
+            }
+        };
         let assignment = Some(task.assignment().to_string())
             .filter(|a| !a.is_empty())
             .map(|a| (a, task.revision().to_string()));
@@ -618,14 +686,19 @@ impl Channel {
                 key: Some(key.clone()),
                 cancel: Some(cancel),
                 live,
-                runbooks: Vec::new(),
+                runbooks: work.runbooks,
                 counts: assignment.as_ref().map(|(name, _revision)| name.clone()),
+                call: work.call,
             };
-            let state_json = serde_json::to_string(&engine_state).ok();
+            let state_json = work
+                .state
+                .as_ref()
+                .and_then(|state| serde_json::to_string(state).ok());
             let (result, run_log) = run_task_with(
                 &self.config,
                 &self.host_id,
-                engine_state,
+                work.state
+                    .unwrap_or_else(|| EngineState::Embedded(regent_sdk::DesiredState::new())),
                 Some(&self.reporter),
                 run,
             )
@@ -854,6 +927,63 @@ mod tests {
         let pause = second.pause.unwrap();
         assert_eq!(pause.until, None);
         assert!(pause.is_active(i64::MAX));
+    }
+
+    const RUNBOOKS: &str =
+        r#"[{"Name":"recycle","From":"Host","Actions":[{"Detail":{"Command":{"Cmd":"true"}}}]}]"#;
+
+    #[test]
+    fn an_assignment_keeps_the_runbooks_it_names() {
+        let with_runbooks = |db_runbooks: &str| {
+            let mut update = DesiredStateUpdate::new();
+            update.set_effective_revision("e1");
+            for (reference, runbooks) in [("git/web", RUNBOOKS), ("git/db", db_runbooks)] {
+                let mut assignment = regent_sdk::proto::AssignmentState::new();
+                assignment.set_assignment(reference);
+                assignment.set_revision("r1");
+                assignment.set_engine_state_json(EMPTY);
+                assignment.set_runbooks_json(runbooks);
+                update.assignments_mut().push(assignment);
+            }
+            update
+        };
+        let (state, unknown) = StoredState::from_update(&with_runbooks(""), None);
+        assert!(unknown.is_empty());
+        let runbooks = state.assignments[0].runbooks().unwrap();
+        assert_eq!(runbooks.len(), 1);
+        assert_eq!(runbooks[0].name, "recycle");
+        assert!(state.assignments[1].runbooks().unwrap().is_empty());
+        let stored: StoredState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(stored, state);
+        let (next, unknown) =
+            StoredState::from_update(&with_runbooks(r#"[{"Name":"no actions"}]"#), Some(&state));
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].0, "git/db");
+        assert_eq!(next.assignments[1], state.assignments[1]);
+    }
+
+    #[test]
+    fn a_task_runs_a_state_or_a_runbook_with_the_runbooks_sent() {
+        let mut task = regent_sdk::proto::RunTask::new();
+        task.set_engine_state_json(EMPTY);
+        task.set_runbooks_json(RUNBOOKS);
+        let work = Work::of(task.as_view()).unwrap();
+        assert!(work.state.is_some() && work.call.is_none());
+        assert_eq!(work.runbooks.len(), 1);
+        let mut task = regent_sdk::proto::RunTask::new();
+        task.set_runbook_json(r#"{"Name":"recycle"}"#);
+        task.set_runbooks_json(RUNBOOKS);
+        let work = Work::of(task.as_view()).unwrap();
+        assert!(work.state.is_none());
+        assert_eq!(work.call.unwrap().name, "recycle");
+        task.set_runbooks_json("{");
+        assert!(
+            Work::of(task.as_view())
+                .err()
+                .unwrap()
+                .starts_with("runbooks:")
+        );
     }
 
     #[test]
