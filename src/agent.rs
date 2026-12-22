@@ -10,13 +10,19 @@
 //!   runs) come on a long-lived `Channel` with the runbooks they need, run
 //!   here as `RegentTask`s, and their reports go through the spool like a
 //!   pass's. Work is remembered by key for a day,
-//!   so a task sent twice runs once.
+//!   so a task sent twice runs once. A task's `From: Runner` runbooks are
+//!   asked of the runner that sent it (`RunnerRunbook`), whose answer
+//!   (`RunnerRunbookDone`) comes back on the channel; an Apply uses the
+//!   remediation counts regency sent with it.
 //! - **Raw REPL commands** (`accept_raw`) run on localhost in a PTY, without
 //!   the host lock; their output goes back as it comes (`RawOutput`), then
 //!   how they ended (`RawDone`). Nothing is spooled: the runner that sent
 //!   one builds its report.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,10 +35,14 @@ use regent_sdk::proto::{
     AgentMessage, DesiredStateUpdate, GatewayMessage, ReporterInfo, RunRaw,
     WatchDesiredStateRequest,
 };
+use regent_sdk::runbook::{
+    RemediationHistory, RunFrom, RunbookReport, RunbookTrigger, RunnerDelegate,
+    RunnerRunbookRequest,
+};
 use regent_sdk::task::{CancellationToken, Mode, RegentTaskReport};
 use regent_sdk::{RegentError, Runbook, RunbookCall};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{RegOpsConfig, RegencyConfig};
@@ -401,6 +411,10 @@ struct Channel {
     /// go with the next `Hello`).
     out: Mutex<Option<mpsc::Sender<AgentMessage>>>,
     slots: Arc<Semaphore>,
+    /// `RunnerRunbook`s waiting for their answer, by request id (dropped
+    /// with the connection: the runner that would answer is gone).
+    asked: Mutex<HashMap<u64, (String, oneshot::Sender<RunbookReport>)>>,
+    next_request: AtomicU64,
 }
 
 /// Keep the agent channel open, forever.
@@ -424,6 +438,8 @@ pub async fn serve_channel(
         memory: Mutex::default(),
         out: Mutex::default(),
         slots,
+        asked: Mutex::default(),
+        next_request: AtomicU64::new(1),
     });
     let mut delay = RECONNECT_MIN;
     loop {
@@ -433,6 +449,7 @@ pub async fn serve_channel(
             Err(details) => warn!(details, "Agent channel to regency lost; reconnecting"),
         }
         *channel.out.lock().expect("out lock") = None;
+        channel.asked.lock().expect("asked lock").clear();
         if started.elapsed() > RECONNECT_MAX {
             delay = RECONNECT_MIN;
         }
@@ -447,11 +464,19 @@ struct Work {
     state: Option<EngineState>,
     call: Option<RunbookCall>,
     runbooks: Vec<Runbook>,
+    history: Option<RemediationHistory>,
 }
 
 impl Work {
     fn of(task: regent_sdk::proto::RunTaskView<'_>) -> Result<Self, String> {
         let runbooks = decode_runbooks(&task.runbooks_json().to_string())?;
+        let history_json = task.remediation_history_json().to_string();
+        let history = match history_json.as_str() {
+            "" => None,
+            json => {
+                Some(serde_json::from_str(json).map_err(|e| format!("remediation counts: {e}"))?)
+            }
+        };
         let call_json = task.runbook_json().to_string();
         if !call_json.is_empty() {
             let call =
@@ -460,6 +485,7 @@ impl Work {
                 state: None,
                 call: Some(call),
                 runbooks,
+                history,
             });
         }
         let state = serde_json::from_str(&task.engine_state_json().to_string())
@@ -468,7 +494,24 @@ impl Work {
             state: Some(state),
             call: None,
             runbooks,
+            history,
         })
+    }
+}
+
+/// The runner that sent a task, reached back through the channel.
+struct ChannelDelegate {
+    channel: Arc<Channel>,
+    key: String,
+    cancel: CancellationToken,
+}
+
+impl RunnerDelegate for ChannelDelegate {
+    fn run(
+        &self,
+        request: RunnerRunbookRequest,
+    ) -> Pin<Box<dyn Future<Output = RunbookReport> + Send + '_>> {
+        Box::pin(self.channel.ask_runner(&self.key, request, &self.cancel))
     }
 }
 
@@ -594,8 +637,92 @@ impl Channel {
         }
     }
 
+    /// Ask the runner that sent task `key` to run a `From: Runner` runbook.
+    async fn ask_runner(
+        &self,
+        key: &str,
+        request: RunnerRunbookRequest,
+        cancel: &CancellationToken,
+    ) -> RunbookReport {
+        let trigger = match &request.attribute {
+            Some(attribute) => RunbookTrigger::Remediation {
+                attribute: attribute.name.clone(),
+            },
+            None => RunbookTrigger::Direct,
+        };
+        let refuse = |why: &str| {
+            RunbookReport::refused(&request.runbook, RunFrom::Runner, trigger.clone(), why)
+        };
+        let request_json = match serde_json::to_string(&request) {
+            Ok(json) => json,
+            Err(e) => return refuse(&format!("request not serializable: {e}")),
+        };
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.asked
+            .lock()
+            .expect("asked lock")
+            .insert(id, (key.to_string(), tx));
+        let mut asked = regent_sdk::proto::RunnerRunbook::new();
+        asked.set_key(key);
+        asked.set_request_id(id);
+        asked.set_request_json(request_json);
+        let mut message = AgentMessage::new();
+        message.set_runner_runbook(asked);
+        let out = self.out.lock().expect("out lock").clone();
+        let sent = match out {
+            Some(out) => out.send(message).await.is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.asked.lock().expect("asked lock").remove(&id);
+            return refuse("the agent channel to regency is not open");
+        }
+        info!(job_id = %key, runbook = %request.runbook, "Runbook asked of the runner");
+        // an agent gateway older than regency 0.20.0 drops the request
+        tokio::select! {
+            answer = rx => match answer {
+                Ok(report) => report,
+                Err(_) => refuse("the agent channel to regency closed before the runner answered"),
+            },
+            () = cancel.cancelled() => {
+                self.asked.lock().expect("asked lock").remove(&id);
+                refuse("the task was cancelled before the runner answered")
+            }
+        }
+    }
+
+    fn runner_answered(&self, answer: regent_sdk::proto::RunnerRunbookDoneView<'_>) {
+        let key = answer.key().to_string();
+        let mut asked = self.asked.lock().expect("asked lock");
+        let Some((asked_key, _)) = asked.get(&answer.request_id()) else {
+            debug!(job_id = %key, "Runbook answer for no request in progress");
+            return;
+        };
+        if *asked_key != key {
+            warn!(job_id = %key, "Runbook answer naming another task, ignored");
+            return;
+        }
+        let Some((_, tx)) = asked.remove(&answer.request_id()) else {
+            return;
+        };
+        let report = serde_json::from_str(&answer.report_json().to_string()).unwrap_or_else(|e| {
+            RunbookReport::refused(
+                "",
+                RunFrom::Runner,
+                RunbookTrigger::Direct,
+                format!("unreadable answer of the runner: {e}"),
+            )
+        });
+        let _ = tx.send(report);
+    }
+
     async fn handle(self: Arc<Self>, message: GatewayMessage) {
         use regent_sdk::proto::refused::Reason;
+        if message.has_runner_runbook_done() {
+            self.runner_answered(message.runner_runbook_done());
+            return;
+        }
         if message.has_cancel() {
             let key = message.cancel().key().to_string();
             if let Some(token) = self.memory.lock().expect("memory lock").running.get(&key) {
@@ -684,11 +811,17 @@ impl Channel {
             let run = TaskRun {
                 mode,
                 key: Some(key.clone()),
-                cancel: Some(cancel),
+                cancel: Some(cancel.clone()),
                 live,
                 runbooks: work.runbooks,
                 counts: assignment.as_ref().map(|(name, _revision)| name.clone()),
                 call: work.call,
+                history: work.history,
+                delegate: Some(Arc::new(ChannelDelegate {
+                    channel: self.clone(),
+                    key: key.clone(),
+                    cancel,
+                })),
             };
             let state_json = work
                 .state
@@ -984,6 +1117,104 @@ mod tests {
                 .unwrap()
                 .starts_with("runbooks:")
         );
+    }
+
+    #[test]
+    fn a_task_carries_regencys_remediation_counts() {
+        let mut task = regent_sdk::proto::RunTask::new();
+        task.set_engine_state_json(EMPTY);
+        assert!(Work::of(task.as_view()).unwrap().history.is_none());
+        let mut sent = RemediationHistory::new();
+        sent.failed("web", chrono::Utc::now());
+        sent.failed("web", chrono::Utc::now());
+        task.set_remediation_history_json(serde_json::to_string(&sent).unwrap());
+        let history = Work::of(task.as_view()).unwrap().history.unwrap();
+        assert_eq!(history.get("web").unwrap().failures, 2);
+    }
+
+    #[tokio::test]
+    async fn a_runner_runbook_is_asked_and_answered_on_the_channel() {
+        let dir = std::env::temp_dir().join(format!("regops-asked-{}", std::process::id()));
+        let regency: RegencyConfig = toml::from_str(&format!(
+            "endpoint = \"https://gw:9443\"\nca_cert_path = \"ca.pem\"\nspool_dir = \"{}\"\n",
+            dir.display()
+        ))
+        .unwrap();
+        let config: RegOpsConfig = toml::from_str(
+            "[Git]\nbranch = \"main\"\nlocal_path = \"/tmp\"\ndesired_state_path = \"x.yaml\"\n[SystemIntegration]\nlog_level = \"Info\"\nlog_format = \"Raw\"\n[Behavior]\nmode = \"Apply\"\ninterval_sec = 30\n",
+        )
+        .unwrap();
+        let channel = Arc::new(Channel {
+            reporter: Reporter::new(&regency, "web-01").unwrap(),
+            config,
+            regency,
+            host_id: "web-01".to_string(),
+            memory: Mutex::default(),
+            out: Mutex::default(),
+            slots: Arc::new(Semaphore::new(1)),
+            asked: Mutex::default(),
+            next_request: AtomicU64::new(1),
+        });
+        let request = RunnerRunbookRequest {
+            run_id: "k1".to_string(),
+            runbook: "drain".to_string(),
+            attribute: None,
+            check_output: None,
+        };
+        let refused = channel
+            .ask_runner("k1", request.clone(), &CancellationToken::new())
+            .await;
+        assert!(refused.refused.unwrap().contains("not open"));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        *channel.out.lock().unwrap() = Some(tx);
+        let delegate = ChannelDelegate {
+            channel: channel.clone(),
+            key: "k1".to_string(),
+            cancel: CancellationToken::new(),
+        };
+        let asking = tokio::spawn(async move { delegate.run(request).await });
+        let message = rx.recv().await.unwrap();
+        let asked = message.runner_runbook();
+        assert_eq!(asked.key(), "k1");
+        let id = asked.request_id();
+        let sent: RunnerRunbookRequest =
+            serde_json::from_str(&asked.request_json().to_string()).unwrap();
+        assert_eq!(sent.runbook, "drain");
+
+        let mut report =
+            RunbookReport::refused("drain", RunFrom::Runner, RunbookTrigger::Direct, "");
+        report.refused = None;
+        report.exit_code = 0;
+        let answer = |key: &str, id: u64| {
+            let mut done = regent_sdk::proto::RunnerRunbookDone::new();
+            done.set_key(key);
+            done.set_request_id(id);
+            done.set_report_json(serde_json::to_string(&report).unwrap());
+            done
+        };
+        channel.runner_answered(answer("other", id).as_view());
+        channel.runner_answered(answer("k1", id + 1).as_view());
+        assert!(!asking.is_finished());
+        channel.runner_answered(answer("k1", id).as_view());
+        let got = asking.await.unwrap();
+        assert!(got.refused.is_none());
+        assert_eq!(got.runbook, "drain");
+        assert!(channel.asked.lock().unwrap().is_empty());
+
+        let cancel = CancellationToken::new();
+        let delegate = ChannelDelegate {
+            channel: channel.clone(),
+            key: "k1".to_string(),
+            cancel: cancel.clone(),
+        };
+        let request = sent;
+        let asking = tokio::spawn(async move { delegate.run(request).await });
+        rx.recv().await.unwrap();
+        cancel.cancel();
+        assert!(asking.await.unwrap().refused.unwrap().contains("cancelled"));
+        assert!(channel.asked.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

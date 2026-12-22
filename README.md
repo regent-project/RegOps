@@ -159,8 +159,8 @@ Actions:
     Detail: !Service { Name: myapp, Do: Restart }
 ```
 
-regops runs `From: Host` runbooks only: an attribute naming a `From: Runner`
-runbook is left non-compliant, with the reason in the report. After
+In its passes regops runs `From: Host` runbooks only: an attribute naming a
+`From: Runner` runbook is left non-compliant, with the reason in the report. After
 `RemediationLimit` failed remediations in a row (default 3), later Applies
 stop remediating the attribute until it is compliant again; the counts are
 kept in `/var/lib/regops/remediations.json` (`%ProgramData%\regops\…` on
@@ -171,8 +171,10 @@ States received from regency (`StateSource = "Regency"`) come with the
 runbooks their attributes name (regency 0.18.0 or later), kept with the last
 state in `state.json`; the repository's `runbooks/` folder is then not read.
 With `accept_tasks`, regency can also run a runbook on its own on this host
-(an ad hoc runbook run, an Apply under the host lock); a `From: Runner`
-runbook is refused there too.
+(an ad hoc runbook run, an Apply under the host lock). In tasks sent by
+regency (0.20.0 or later), `From: Runner` runbooks run on the runner that
+sent the task, asked over the agent channel, and an Apply uses the
+remediation counts regency sends instead of `remediations.json`.
 
 ### Reporting to regency
 

@@ -2,10 +2,12 @@ use regent_sdk::engine::EngineState;
 use regent_sdk::hosts::live::RunLog;
 use regent_sdk::hosts::managed_host::ManagedHostBuilder;
 use regent_sdk::hosts::transports::{Connection, TargetUser};
+use regent_sdk::runbook::{RemediationHistory, RunnerDelegate};
 use regent_sdk::state::compliance::HostStatus;
 use regent_sdk::task::CancellationToken;
 use regent_sdk::task::{Mode, RegentTask, RegentTaskReport};
 use regent_sdk::{RegentError, Runbook, RunbookCall};
+use std::sync::Arc;
 use tracing::{error, info, span, warn};
 
 use crate::common::{GitAuthentication, RunningMode, init_tracing};
@@ -211,6 +213,11 @@ pub struct TaskRun {
     pub counts: Option<String>,
     /// A runbook run on its own instead of the desired state.
     pub call: Option<RunbookCall>,
+    /// Regency's counts for this Apply: used instead of the local ones,
+    /// and not kept here (regency records what the report says).
+    pub history: Option<RemediationHistory>,
+    /// Who runs its `From: Runner` runbooks (refused without one).
+    pub delegate: Option<Arc<dyn RunnerDelegate>>,
 }
 
 impl TaskRun {
@@ -223,6 +230,8 @@ impl TaskRun {
             runbooks: Vec::new(),
             counts: None,
             call: None,
+            history: None,
+            delegate: None,
         }
     }
 }
@@ -280,16 +289,26 @@ pub async fn run_task_with(
         None => RegentTask::from(managed_host_builder, desired_state, run.mode)
             .with_runbooks(run.runbooks),
     };
-    task.refuse_runner_runbooks();
+    match run.delegate {
+        Some(delegate) => task.delegate_runner_runbooks(delegate),
+        None => task.refuse_runner_runbooks(),
+    }
     if let Some(key) = run.key {
         task = task.with_idempotency_key(key);
     }
-    let counts = run
-        .counts
-        .filter(|_| task.mode() == Mode::Apply && task.runbook_run().is_none())
-        .map(|name| (Counts::in_state_dir(), name));
-    if let Some((store, name)) = &counts {
-        task = task.with_remediation_history(store.get(name));
+    let counted = task.mode() == Mode::Apply && task.runbook_run().is_none();
+    let mut counts = None;
+    match run.history.filter(|_| counted) {
+        Some(history) => task = task.with_remediation_history(history),
+        None => {
+            counts = run
+                .counts
+                .filter(|_| counted)
+                .map(|name| (Counts::in_state_dir(), name));
+            if let Some((store, name)) = &counts {
+                task = task.with_remediation_history(store.get(name));
+            }
+        }
     }
     task.set_engine_settings(config.ansible.engine_settings());
     let secrets = config.ansible.secret_providers();
@@ -413,6 +432,82 @@ mod runbook_tests {
             dir = dir.display()
         ))
         .unwrap()
+    }
+
+    struct FakeRunner(std::sync::Mutex<Vec<String>>);
+
+    impl RunnerDelegate for FakeRunner {
+        fn run(
+            &self,
+            request: regent_sdk::runbook::RunnerRunbookRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = regent_sdk::runbook::RunbookReport> + Send + '_>,
+        > {
+            let attribute = request.attribute.as_ref().map(|a| a.name.clone());
+            self.0
+                .lock()
+                .unwrap()
+                .push(attribute.clone().unwrap_or_default());
+            let mut report = regent_sdk::runbook::RunbookReport::refused(
+                &request.runbook,
+                regent_sdk::runbook::RunFrom::Runner,
+                regent_sdk::runbook::RunbookTrigger::Remediation {
+                    attribute: attribute.unwrap_or_default(),
+                },
+                "",
+            );
+            report.refused = None;
+            Box::pin(async move { report })
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_runbooks_go_to_the_delegate_and_regency_counts_win() {
+        let dir =
+            std::env::temp_dir().join(format!("regops-runbook-delegate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("fixed");
+        let runbooks = vec![
+            Runbook::from_yaml(&format!(
+                "Name: fix\nFrom: Host\nActions:\n  - Detail: !Command {{ Cmd: 'touch {}' }}\n",
+                marker.display()
+            ))
+            .unwrap(),
+            Runbook::from_yaml(
+                "Name: drain\nFrom: Runner\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
+            )
+            .unwrap(),
+        ];
+        let state = DesiredState::from_raw_yaml(&format!(
+            "Attributes:\n  - Name: fixed\n    Become: !None\n    Detail: !CommandCheck {{ Cmd: 'test -e {marker}' }}\n    Remediate: !Runbook {{ Name: fix }}\n  - Name: drained\n    Become: !None\n    Detail: !CommandCheck {{ Cmd: 'false' }}\n    Remediate: !Runbook {{ Name: drain }}\n",
+            marker = marker.display()
+        ))
+        .unwrap();
+        let mut history = RemediationHistory::new();
+        for _ in 0..3 {
+            history.failed("fixed", chrono::Utc::now());
+        }
+        let runner = Arc::new(FakeRunner(std::sync::Mutex::default()));
+        let config = config(&dir);
+        let run = TaskRun {
+            runbooks,
+            history: Some(history),
+            delegate: Some(runner.clone()),
+            ..TaskRun::pass(&config)
+        };
+        let (result, _log) =
+            run_task_with(&config, "local", EngineState::Embedded(state), None, run).await;
+        let status = result.outcome().as_ref().unwrap();
+        let reports = status.attributes();
+        let fixed = reports.iter().find(|a| a.name == "fixed").unwrap();
+        assert!(fixed.remediation_limit_reached.is_some(), "{fixed:?}");
+        assert!(!marker.exists());
+        let drained = reports.iter().find(|a| a.name == "drained").unwrap();
+        assert!(drained.refused.is_none(), "{drained:?}");
+        assert!(drained.runbook.as_ref().unwrap().refused.is_none());
+        assert_eq!(*runner.0.lock().unwrap(), vec!["drained".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
