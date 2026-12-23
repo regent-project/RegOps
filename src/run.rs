@@ -567,7 +567,7 @@ mod runbook_tests {
         let marker = dir.join("marked");
         let runbooks = vec![
             Runbook::from_yaml(&format!(
-                "Name: mark\nFrom: Host\nInputs:\n  tag:\n    Type: String\n    Required: true\nActions:\n  - Detail: !Command {{ Cmd: 'echo \"$REGENT_INPUT_TAG\" > {}' }}\n",
+                "Name: mark\nFrom: Host\nInputs:\n  tag:\n    Type: String\nActions:\n  - Detail: !Command {{ Cmd: 'echo \"$REGENT_INPUT_TAG\" > {}' }}\n",
                 marker.display()
             ))
             .unwrap(),

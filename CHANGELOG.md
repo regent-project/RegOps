@@ -1,21 +1,13 @@
-# Release v0.24.0
+# Release v0.25.0
 
 ## What's Changed
 
-### `From: Runner` runbooks through regency (regent-sdk 0.35.0)
+### Runbook inputs: a default, or required (regent-sdk 0.36.0)
 
-Updated to regent-sdk v0.35.0 (from v0.34.0). Needs regency 0.20.0 or later.
+Updated to regent-sdk v0.36.0 (from v0.35.0).
 
-- **`From: Runner` runbooks run on the runner** (`accept_tasks`): when a
-  task sent by regency names a runbook that must run from the runner
-  (an attribute's remediation, or a runbook run on its own), regops asks
-  the runner that sent the task over the agent channel and waits for its
-  answer; the runner decides what runs from the task it sent. The answer
-  is in the task's report like any runbook's. With an older regency the
-  request goes unanswered until the task is cancelled; a closed channel
-  gives a refused runbook.
-- `From: Runner` runbooks of passes (the repository's state, or the state
-  received from regency) stay refused: no runner sent them.
-- **Remediation counts from regency:** an Apply sent by regency uses the
-  counts regency sent with it (regency keeps them from the reports) instead
-  of the local `remediations.json`, which stays for passes.
+- **Changed behaviour:** a runbook input without a `Default` is now required:
+  a run missing it is refused before anything runs. It used to be left unset
+  unless it said `Required: true`. Give it a `Default` (e.g. `''`) to keep it
+  optional.
+- `Required` in a runbook is accepted and ignored: existing files still load.
