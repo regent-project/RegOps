@@ -238,8 +238,9 @@ impl TaskRun {
 
 /// The runbooks of the repository's `runbooks_path` folder.
 fn repo_runbooks(config: &RegOpsConfig) -> Result<Vec<Runbook>, String> {
-    let dir = std::path::Path::new(&config.git.local_path).join(&config.git.runbooks_path);
-    runbooks::load(&dir).map_err(|details| {
+    let repo = std::path::Path::new(&config.git.local_path);
+    let scripts = config.git.scripts_path.as_ref().map(|path| repo.join(path));
+    runbooks::load(&repo.join(&config.git.runbooks_path), scripts.as_deref()).map_err(|details| {
         error!(details, "Invalid runbook");
         format!("Invalid runbook: {details}")
     })

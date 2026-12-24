@@ -177,10 +177,10 @@ Actions:
       StopOnError: false              # the script's own exit code decides
 ```
 
-Paths are relative to the runbook's file and cannot leave its folder (no
-`..`), so keep scripts below the runbooks folder,
-or set `runbooks_path` to the folder of your scripts and put the runbooks there
-(it must hold no other `*.yaml` file). Symbolic links are refused, and an `Include` matching
+Paths are relative to the runbook's folder and cannot leave it (no `..`).
+When the scripts live elsewhere in the repository, set `scripts_path` in
+`[Git]`: the paths of every runbook are then relative to that folder (`"."` =
+the repository's root, so `Entrypoint: tools/purge.sh`). Symbolic links are refused, and an `Include` matching
 nothing is an error. The host needs the interpreter: nothing is installed.
 
 In its passes regops runs `From: Host` runbooks only: an attribute naming a

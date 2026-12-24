@@ -14,8 +14,9 @@ use regent_sdk::runbook::RemediationHistory;
 use tracing::warn;
 
 /// The runbooks of `dir` (`*.yaml`, `*.yml`; scripts and the files they
-/// include relative to each runbook); none when `dir` does not exist.
-pub fn load(dir: &Path) -> Result<Vec<Runbook>, String> {
+/// include relative to `scripts`, or to each runbook without it); none when
+/// `dir` does not exist.
+pub fn load(dir: &Path, scripts: Option<&Path>) -> Result<Vec<Runbook>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -33,7 +34,7 @@ pub fn load(dir: &Path) -> Result<Vec<Runbook>, String> {
     files.sort();
     let mut runbooks: Vec<Runbook> = Vec::new();
     for file in files {
-        let runbook = Runbook::from_file(&file).map_err(|e| format!("{e}"))?;
+        let runbook = read(&file, scripts).map_err(|e| format!("{}: {e}", file.display()))?;
         runbook
             .check()
             .map_err(|e| format!("{}: {e}", file.display()))?;
@@ -47,6 +48,16 @@ pub fn load(dir: &Path) -> Result<Vec<Runbook>, String> {
         runbooks.push(runbook);
     }
     Ok(runbooks)
+}
+
+fn read(file: &Path, scripts: Option<&Path>) -> Result<Runbook, String> {
+    let Some(scripts) = scripts else {
+        return Runbook::from_file(file).map_err(|e| e.to_string());
+    };
+    let raw = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let mut runbook = Runbook::from_yaml(&raw).map_err(|e| e.to_string())?;
+    runbook.load_files(scripts).map_err(|e| e.to_string())?;
+    Ok(runbook)
 }
 
 /// Serializes the read-modify-write of the counts file (tasks run in
@@ -117,7 +128,7 @@ mod tests {
     #[test]
     fn runbooks_come_from_the_folder() {
         let dir = temp("runbooks");
-        assert!(load(&dir.join("absent")).unwrap().is_empty());
+        assert!(load(&dir.join("absent"), None).unwrap().is_empty());
         let restart = |include: &str| {
             format!(
                 "Name: restart\nFrom: Host\nActions:\n  - Detail: !Script {{ Interpreter: Sh, Entrypoint: restart.sh, Include: ['{include}'] }}\n"
@@ -127,10 +138,10 @@ mod tests {
         std::fs::write(dir.join("restart.sh"), ". lib/common.sh\n").unwrap();
         std::fs::write(dir.join("lib/common.sh"), "true\n").unwrap();
         std::fs::write(dir.join("restart.yaml"), restart("libs/**")).unwrap();
-        assert!(load(&dir).unwrap_err().contains("libs/**"));
+        assert!(load(&dir, None).unwrap_err().contains("libs/**"));
         std::fs::write(dir.join("restart.yaml"), restart("lib/**")).unwrap();
         std::fs::write(dir.join("notes.txt"), "not a runbook").unwrap();
-        let runbooks = load(&dir).unwrap();
+        let runbooks = load(&dir, None).unwrap();
         assert_eq!(runbooks.len(), 1);
         assert_eq!(runbooks[0].name, "restart");
         assert!(runbooks[0].is_resolved());
@@ -139,7 +150,31 @@ mod tests {
             "Name: restart\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",
         )
         .unwrap();
-        assert!(load(&dir).unwrap_err().contains("defined twice"));
+        assert!(load(&dir, None).unwrap_err().contains("defined twice"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_can_live_elsewhere_in_the_repository() {
+        let dir = temp("scripts");
+        for folder in ["runbooks", "tools/lib", ".git"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::fs::write(dir.join("tools/purge.sh"), "true\n").unwrap();
+        std::fs::write(dir.join("tools/lib/common.sh"), "true\n").unwrap();
+        std::fs::write(dir.join(".git/hook.sh"), "true\n").unwrap();
+        std::fs::write(
+            dir.join("runbooks/purge.yaml"),
+            "Name: purge\nFrom: Host\nActions:\n  - Detail: !Script { Interpreter: Sh, Entrypoint: tools/purge.sh, Include: ['**/*.sh'] }\n",
+        )
+        .unwrap();
+        let runbooks = load(&dir.join("runbooks"), Some(&dir)).unwrap();
+        let files: Vec<&String> = runbooks[0]
+            .scripts()
+            .flat_map(|script| script.files.keys())
+            .collect();
+        assert_eq!(files, ["tools/lib/common.sh", "tools/purge.sh"]);
+        assert!(load(&dir.join("runbooks"), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -164,6 +164,7 @@ pub fn config_init(
             local_path: local_path.to_string(),
             desired_state_path: desired_state_path.to_string(),
             runbooks_path: "runbooks".to_string(),
+            scripts_path: None,
             auth,
         },
         behavior: BehaviorConfig {

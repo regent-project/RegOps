@@ -204,6 +204,10 @@ pub struct GitConfig {
     /// folder means none.
     #[serde(default = "default_runbooks_path")]
     pub runbooks_path: String,
+    /// Folder of the repository the runbooks' script paths are relative to
+    /// (`.` = its root); unset, each runbook's own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts_path: Option<String>,
     pub auth: Option<AuthMode>,
 }
 
