@@ -53,6 +53,8 @@ use crate::run::{TaskRun, log_outcome, run_task_with};
 const KEY_MEMORY: Duration = Duration::from_secs(24 * 3600);
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// Runbooks come with their files: over the default 4 MB for a few of them.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Raw output sent in one `RawOutput` at most.
 const RAW_CHUNK: usize = 32 * 1024;
 /// After an interrupt, how long a raw command has to end.
@@ -266,6 +268,7 @@ pub async fn watch_state(
             }
             request.set_reporter(reporter_info);
             let mut stream = ReportingClient::new(channel)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .watch_desired_state(request)
                 .await
                 .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
@@ -608,6 +611,7 @@ impl Channel {
         message.set_hello(hello);
         tx.send(message).await.map_err(|e| e.to_string())?;
         let mut incoming = ReportingClient::new(transport)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .channel(tokio_stream::wrappers::ReceiverStream::new(rx))
             .await
             .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
