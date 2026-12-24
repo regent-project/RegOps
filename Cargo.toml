@@ -1,6 +1,6 @@
 [package]
 name = "regops"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 authors     = ["Romain SUZANNE <romzorus591@gmail.com>"]
 repository  = "https://github.com/regent-project/regops.git"
@@ -13,7 +13,7 @@ categories  = ["config"]
 gix = { version = "0.90.0", features = ["blocking-network-client", "blocking-http-transport-reqwest", "blocking-http-transport-reqwest-rust-tls"] }
 hostname = "0.4.2"
 # `ansible`: runs Ansible states when ansible-core is installed (Unix)
-regent-sdk = { version = "0.36.0", features = ["grpc", "ansible"] }
+regent-sdk = { version = "0.37.0", features = ["grpc", "ansible"] }
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.0"
@@ -37,7 +37,7 @@ tokio-stream = "0.1"
 # Windows (run as a Windows service; Windows attributes of regent-sdk)
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-regent-sdk = { version = "0.36.0", features = ["grpc", "windows"] }
+regent-sdk = { version = "0.37.0", features = ["grpc", "windows"] }
 
 [dev-dependencies]
 tokio-stream = { version = "0.1", features = ["net"] }

@@ -13,8 +13,8 @@ use regent_sdk::Runbook;
 use regent_sdk::runbook::RemediationHistory;
 use tracing::warn;
 
-/// The runbooks of `dir` (`*.yaml`, `*.yml`; script files relative to each
-/// runbook); none when `dir` does not exist.
+/// The runbooks of `dir` (`*.yaml`, `*.yml`; scripts and the files they
+/// include relative to each runbook); none when `dir` does not exist.
 pub fn load(dir: &Path) -> Result<Vec<Runbook>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -118,16 +118,22 @@ mod tests {
     fn runbooks_come_from_the_folder() {
         let dir = temp("runbooks");
         assert!(load(&dir.join("absent")).unwrap().is_empty());
-        std::fs::write(
-            dir.join("restart.yaml"),
-            "Name: restart\nFrom: Host\nActions:\n  - Detail: !Script { Interpreter: Sh, File: restart.sh }\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("restart.sh"), "systemctl restart myapp\n").unwrap();
+        let restart = |include: &str| {
+            format!(
+                "Name: restart\nFrom: Host\nActions:\n  - Detail: !Script {{ Interpreter: Sh, Entrypoint: restart.sh, Include: ['{include}'] }}\n"
+            )
+        };
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("restart.sh"), ". lib/common.sh\n").unwrap();
+        std::fs::write(dir.join("lib/common.sh"), "true\n").unwrap();
+        std::fs::write(dir.join("restart.yaml"), restart("libs/**")).unwrap();
+        assert!(load(&dir).unwrap_err().contains("libs/**"));
+        std::fs::write(dir.join("restart.yaml"), restart("lib/**")).unwrap();
         std::fs::write(dir.join("notes.txt"), "not a runbook").unwrap();
         let runbooks = load(&dir).unwrap();
         assert_eq!(runbooks.len(), 1);
         assert_eq!(runbooks[0].name, "restart");
+        assert!(runbooks[0].is_resolved());
         std::fs::write(
             dir.join("twice.yml"),
             "Name: restart\nFrom: Host\nActions:\n  - Detail: !Command { Cmd: 'true' }\n",

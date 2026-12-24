@@ -1,13 +1,23 @@
-# Release v0.25.0
+# Release v0.26.0
 
 ## What's Changed
 
-### Runbook inputs: a default, or required (regent-sdk 0.36.0)
+### Runbooks run existing scripts, unchanged (regent-sdk 0.37.0)
 
-Updated to regent-sdk v0.36.0 (from v0.35.0).
+Updated to regent-sdk v0.37.0 (from v0.36.0).
 
-- **Changed behaviour:** a runbook input without a `Default` is now required:
-  a run missing it is refused before anything runs. It used to be left unset
-  unless it said `Required: true`. Give it a `Default` (e.g. `''`) to keep it
-  optional.
-- `Required` in a runbook is accepted and ignored: existing files still load.
+- **Scripts with their files:** a `Script` action names an `Entrypoint` and
+  the files it needs (`Include` / `Exclude`, wildcards, `**` for
+  subfolders), with `Args`, `StopOnError: false`, `WorkingDirectory` and
+  any interpreter (`!Other { Program: perl }`).
+- **Documentation in runbooks:** `Description`, `RunbookUrl` and `Guide`,
+  for people; never run.
+- **Breaking:** `File` is now `Entrypoint`. Its path cannot leave the
+  runbook's folder: `../scripts/x.sh` is refused, move the script or the
+  runbook.
+- Scripts run in the folder of their files, with the user's own umask.
+- Fixed: scripts of 128 KB or more failed on Linux, PowerShell scripts
+  starting with `param(...)` failed.
+
+Upgrade the agents before using these fields in regency: an older regops
+refuses a runbook holding them.

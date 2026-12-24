@@ -137,7 +137,7 @@ A desired state holds attributes only (regent-sdk 0.33.0). An Apply
 re-checks each attribute it remediates. A check (`HttpCheck`, `TcpCheck`,
 `CommandCheck`, `ProbeCheck`) or any attribute can name a **runbook** as its
 remediation; the runbooks are YAML files of the repository's `runbooks/`
-folder (`runbooks_path` in `[Git]`), with their script files next to them:
+folder (`runbooks_path` in `[Git]`), with their script files next to them or below:
 
 ```yaml
 # desired_state.yaml
@@ -158,6 +158,30 @@ Actions:
   - Become: !Sudo
     Detail: !Service { Name: myapp, Do: Restart }
 ```
+
+An existing script runs unchanged, with the files it needs:
+
+```yaml
+# runbooks/purge-logs.yaml
+Name: purge-logs
+Description: Delete old application logs
+RunbookUrl: https://wiki.example.com/purge-logs   # for people: never run
+From: Host
+Actions:
+  - Detail: !Script
+      Interpreter: Bash               # Sh, Python, Pwsh, !Other { Program: perl }...
+      Entrypoint: purge.sh
+      Include: ['lib/**', 'config/*.txt']
+      Exclude: ['*_test.sh']
+      Args: ['--days', '7']
+      StopOnError: false              # the script's own exit code decides
+```
+
+Paths are relative to the runbook's file and cannot leave its folder (no
+`..`), so keep scripts below the runbooks folder,
+or set `runbooks_path` to the folder of your scripts and put the runbooks there
+(it must hold no other `*.yaml` file). Symbolic links are refused, and an `Include` matching
+nothing is an error. The host needs the interpreter: nothing is installed.
 
 In its passes regops runs `From: Host` runbooks only: an attribute naming a
 `From: Runner` runbook is left non-compliant, with the reason in the report. After

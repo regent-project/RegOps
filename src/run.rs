@@ -514,14 +514,24 @@ mod runbook_tests {
     async fn repository_runbooks_remediate_and_runner_ones_are_refused() {
         let dir = std::env::temp_dir().join(format!("regops-runbook-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("runbooks")).unwrap();
+        std::fs::create_dir_all(dir.join("runbooks/lib")).unwrap();
         let marker = dir.join("fixed");
         std::fs::write(
             dir.join("runbooks/fix.yaml"),
             format!(
-                "Name: fix\nFrom: Host\nActions:\n  - Detail: !Command {{ Cmd: 'touch {}' }}\n",
+                "Name: fix\nGuide: for people\nFrom: Host\nActions:\n  - Detail: !Script {{ Interpreter: Sh, Entrypoint: fix.sh, Include: ['lib/*.sh'], Args: ['{}'] }}\n",
                 marker.display()
             ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("runbooks/fix.sh"),
+            ". \"$(dirname \"$0\")/lib/mark.sh\"\nmark \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("runbooks/lib/mark.sh"),
+            "mark() { touch \"$1\"; }\n",
         )
         .unwrap();
         std::fs::write(
