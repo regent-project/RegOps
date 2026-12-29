@@ -1,9 +1,15 @@
-# Release v0.27.1
+# Release v0.27.2
 
 ## What's Changed
 
-### Hosts using many runbooks with files
+### Package checks (regent-sdk 0.37.1)
 
-- Messages from regency can now be up to 64 MB (4 MB before). A host whose
-  desired states name many runbooks with large files could exceed the former
-  limit, and then received neither its state nor its tasks.
+The next Assess may report hosts that were wrongly compliant.
+
+- **Fedora 41 and later:** a missing package no longer passes as installed.
+- **Debian, Ubuntu:** nor does a package removed but not purged.
+- **`Alloy` and `FluentBit`** can be compliant on Debian 12 and later without
+  `/etc/apt/sources.list`; `FluentBit` installs `gnupg` and `NodeExporter`
+  installs `tar` when missing.
+- Package installs get 10 minutes by default (was 1), full upgrades 30
+  (was 5).
