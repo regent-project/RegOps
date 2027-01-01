@@ -1,15 +1,17 @@
-# Release v0.27.2
+# Release v0.28.0
 
 ## What's Changed
 
-### Package checks (regent-sdk 0.37.1)
+### Lighter passes (regent-sdk 0.38.0)
 
-The next Assess may report hosts that were wrongly compliant.
+The read-only commands of most attributes now run together, in one shell
+instead of one per command. Same verdicts, same live view.
 
-- **Fedora 41 and later:** a missing package no longer passes as installed.
-- **Debian, Ubuntu:** nor does a package removed but not purged.
-- **`Alloy` and `FluentBit`** can be compliant on Debian 12 and later without
-  `/etc/apt/sources.list`; `FluentBit` installs `gnupg` and `NodeExporter`
-  installs `tar` when missing.
-- Package installs get 10 minutes by default (was 1), full upgrades 30
-  (was 5).
+With sudo, its log shows one `sh -s` line for a group of commands; each command
+stays in the log of the pass.
+
+### Fixed
+
+- **`Service` with `Enabled: false`** disabled the service, then enabled it
+  again, at every Apply.
+- `LineInFile` gets 5 seconds by default (was 1).
